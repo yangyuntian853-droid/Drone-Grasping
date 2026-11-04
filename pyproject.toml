@@ -16,7 +16,7 @@ test = ["pytest>=8,<10"]
 capture-lab = "capture_sim.__main__:main"
 
 [tool.setuptools.package-data]
-capture_sim = ["web/*.html"]
+capture_sim = ["web/*.html", "web/*.js", "web/vendor/*.js", "web/vendor/*.txt"]
 
 [tool.setuptools.packages.find]
 include = ["capture_sim*"]
