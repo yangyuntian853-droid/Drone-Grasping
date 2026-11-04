@@ -204,3 +204,233 @@ MPLCONFIGDIR=/tmp/capture-lab-mpl .venv/bin/python -m capture_sim benchmark --se
 默认方案 25° 下首次条件成立平均为 3.077 s；50° 只有成功的两次平均为 5.675 s，另外三次在 12 s 内未成立，不能将这个均值当作五次平均完成时间。30 次均未记录到负接触距离（`max_penetration_mm=0`）；这是当前软接触参数与有限子步采样下的统计，不是实机零碰撞保证。较大摆幅和较长延迟仍可能让目标离开视野，当前减速保持后不保证能自动重新看到目标。
 
 因此本轮明确的收益主要是**修正腕部视觉建模、改善观察布置与测量链路**，尚不能声称 i16 已能稳定抓取 50° 摆动目标。局部跟踪在额外种子上有退化，保持为可选。安装偏置不是从真实 i16 手眼标定取得的，也没有统计置信区间或真实 D405 数据验证。
+
+## Windows 下的 Gazebo / ROS 2 接口补充
+
+本节按 Windows 11 + WSL2 Ubuntu 24.04 + ROS 2 Jazzy + Gazebo Harmonic 编写。Windows 通过 WSLg 显示 Linux 图形窗口，ROS 节点和 Gazebo 均在同一个 WSL 发行版中运行。Jazzy 与 Harmonic 的配套关系见 [Gazebo 安装说明](https://gazebosim.org/docs/harmonic/)；Windows 图形支持见 [Microsoft WSLg 文档](https://learn.microsoft.com/en-us/windows/wsl/tutorials/gui-apps)。
+
+本节提供环境准备、接口约定、控制器配置和可复制的控制示例。当前仓库可直接运行的物理后端为 MuJoCo，Gazebo 的 i16 场景、六轴规划和视觉 ROS 节点仍需按以下约定接入。示例代码仅完成 ROS 控制接口联调，Windows / WSL2 / Gazebo 联合运行待在目标电脑验证。
+
+### 1. Windows 与 WSL 环境
+
+在管理员 PowerShell 中执行，按安装提示重启并设置 Ubuntu 用户。
+
+```powershell
+wsl --install -d Ubuntu-24.04
+wsl --update
+wsl --list --verbose
+```
+
+检查 Ubuntu 的 VERSION 列为 2。安装命令与前置条件见 [Microsoft WSL 安装指南](https://learn.microsoft.com/en-us/windows/wsl/install)。
+
+进入 Ubuntu 终端，按 [ROS 2 Jazzy Ubuntu 安装指南](https://docs.ros.org/en/jazzy/Installation/Ubuntu-Install-Debs.html) 完成 locale、软件源和 `ros-jazzy-desktop` 安装，再执行以下命令。所有后续 Bash 命令均在 Ubuntu 中运行。
+
+```bash
+sudo apt update
+sudo apt install ros-jazzy-ros-gz ros-jazzy-gz-ros2-control \
+  ros-jazzy-ros2-controllers ros-jazzy-xacro python3-venv python3-numpy
+source /opt/ros/jazzy/setup.bash
+ros2 launch ros_gz_sim gz_sim.launch.py gz_args:="-r empty.sdf"
+```
+
+每个新终端都要加载 `/opt/ros/jazzy/setup.bash`。Gazebo 窗口成功打开后，再导入 i16 模型、配重、相机和吸盘。若图形启动失败，先检查 WSLg 与显卡驱动；可用 `gz sim -s -r empty.sdf` 单独验证服务端启动。空场景用于检查安装，不含机械臂。
+
+需要在同一 Ubuntu 环境复用项目估计器时，在下载的项目根目录执行以下命令。ROS Python 使用 Ubuntu 系统 Python 对应的环境。
+
+```bash
+python3 -m venv --system-site-packages .venv-ros
+source .venv-ros/bin/activate
+python -m pip install -e .
+python -c "import rclpy; from capture_sim.estimation import Estimator"
+```
+
+### 2. 模型与接口约定
+
+Gazebo 场景需先准备对应 i16 的 URDF/Xacro、网格、惯量、碰撞体、关节限制及世界文件。模型来源可从 [AUBO 官方模型库](https://github.com/AuboRobot/aubo_description) 查起，并核对实际硬件版本及 i16 支持情况。当前 `capture_sim/geometry.py` 的 IK 面向三关节台架；i16 适配层需提供六轴 FK/IK、TCP 偏置和轨迹限速。
+
+下表中的话题和坐标名称为本节约定。接入时让模型、控制器和节点统一使用这些名称，或明确配置重映射。
+
+| 接口 | ROS 2 类型 | 用途 |
+|---|---|---|
+| `/clock` | `rosgraph_msgs/msg/Clock` | Gazebo 仿真时间 |
+| `/joint_states` | `sensor_msgs/msg/JointState` | 六轴关节反馈，按名称匹配 |
+| `/tf`、`/tf_static` | `tf2_msgs/msg/TFMessage` | 基座、法兰、TCP、相机的坐标链 |
+| `/camera/image_raw` | `sensor_msgs/msg/Image` | 标签检测图像 |
+| `/camera/depth/image_raw` | `sensor_msgs/msg/Image` | 深度图，适配层处理编码与米制换算 |
+| `/camera/camera_info` | `sensor_msgs/msg/CameraInfo` | 与所用图像匹配的内参 |
+| `/capture/target_pose` | `geometry_msgs/msg/PoseWithCovarianceStamped` | 视觉节点输出，采集时间戳，`frame_id=base_link` |
+| `/arm_controller/follow_joint_trajectory` | `control_msgs/action/FollowJointTrajectory` | 六轴轨迹执行与结果反馈 |
+
+Gazebo 传输中的相机和时钟话题由 `ros_gz_bridge` 映射到 ROS。先用 `gz topic -l` 确认实际名称，再配置桥接；图像、深度及 CameraInfo 的分辨率、坐标系和投影必须对应。`joint_states` 由关节状态广播器发布。`robot_state_publisher` 根据 URDF 与关节反馈发布 TF，并补齐安装外参。
+
+例如，先检查 Gazebo 是否发布 `/clock`，若实际话题是 `/world/<世界名称>/clock`，将下列桥接的 Gazebo 侧名称替换为实际名称并重映射到 ROS `/clock`。
+
+```bash
+ros2 run ros_gz_bridge parameter_bridge '/clock@rosgraph_msgs/msg/Clock[gz.msgs.Clock'
+```
+
+所有估计、TF 和控制节点启用 `use_sim_time:=true`。图像按采集时刻查询 `base_link → camera_optical_frame`；仿真时间回跳时重建估计器和观测队列。Gazebo 相机输出需要由视觉节点完成检测和坐标转换，仓库中的 `TagCamera.render()` 用于合成观测。桥接参数与支持类型见 [ros_gz_bridge 官方说明](https://github.com/gazebosim/ros_gz/tree/jazzy/ros_gz_bridge)。
+
+### 3. 关节控制器配置
+
+在 i16 的模型中为六个受控关节配置 `ros2_control`，hardware plugin 使用 `gz_ros2_control/GazeboSimSystem`，每个关节提供 `position` 命令接口及 `position`、`velocity` 状态接口。模型还需加载 `gz_ros2_control::GazeboSimROS2ControlPlugin` 并通过 `parameters` 指向控制器 YAML 的绝对路径。插件示例与关节接口写法见 [gz_ros2_control 文档](https://control.ros.org/jazzy/doc/gz_ros2_control/doc/index.html)。
+
+将下面内容保存为 `controllers.yaml`。`joint1` 至 `joint6` 是示例名，使用前全部替换为所选 i16 URDF 中的真实关节名称，Python 示例中的顺序也要一致。
+
+```yaml
+controller_manager:
+  ros__parameters:
+    update_rate: 250
+    use_sim_time: true
+    joint_state_broadcaster:
+      type: joint_state_broadcaster/JointStateBroadcaster
+    arm_controller:
+      type: joint_trajectory_controller/JointTrajectoryController
+
+arm_controller:
+  ros__parameters:
+    joints: [joint1, joint2, joint3, joint4, joint5, joint6]
+    command_interfaces: [position]
+    state_interfaces: [position, velocity]
+    allow_partial_joints_goal: false
+```
+
+250 Hz 是本节联调设置，需结合物理步长和 WSL 计算性能调整。启动包含模型和插件的场景后，在另一个 Ubuntu 终端激活控制器。若控制器管理器配置了命名空间，相应修改 `-c`。
+
+```bash
+source /opt/ros/jazzy/setup.bash
+ros2 run controller_manager spawner joint_state_broadcaster -c /controller_manager
+ros2 run controller_manager spawner arm_controller -c /controller_manager
+ros2 control list_controllers -c /controller_manager
+ros2 topic echo /joint_states --once
+ros2 action list -t
+```
+
+检查两个控制器均为 `active`，且出现 `/arm_controller/follow_joint_trajectory`。
+
+### 4. Python 轨迹控制示例
+
+将以下代码保存为 `gazebo_joint_command.py`，在 ROS 已加载的 Ubuntu 终端运行。默认发送一次保持当前关节角的轨迹，用于联调控制接口。传入 `target_positions` 后发送六轴目标角度，单位为弧度，持续时间由 `duration_s` 指定。目标应来自已检查关节限制、速度、加速度及碰撞的六轴规划器。
+
+```python
+import math
+import time
+
+import rclpy
+from action_msgs.msg import GoalStatus
+from control_msgs.action import FollowJointTrajectory
+from rclpy.action import ActionClient
+from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data
+from sensor_msgs.msg import JointState
+from trajectory_msgs.msg import JointTrajectoryPoint
+from builtin_interfaces.msg import Duration
+
+
+class GazeboJointCommand(Node):
+    def __init__(self):
+        super().__init__('gazebo_joint_command')
+        self.names = list(self.declare_parameter(
+            'joint_names', ['joint1', 'joint2', 'joint3',
+                            'joint4', 'joint5', 'joint6']).value)
+        self.target = list(self.declare_parameter('target_positions', [0.0] * 6).value)
+        self.hold = self.declare_parameter('hold_current', True).value
+        self.duration = float(self.declare_parameter('duration_s', 2.0).value)
+        if (len(self.names) != 6 or len(set(self.names)) != 6
+                or len(self.target) != 6
+                or not all(math.isfinite(v) for v in self.target)
+                or not math.isfinite(self.duration) or self.duration < 0.1):
+            raise ValueError('Expected six unique joint names, six finite angles and duration >= 0.1 s')
+        self.current = None
+        self.received_at = None
+        self.sub = self.create_subscription(
+            JointState, '/joint_states', self.on_state, qos_profile_sensor_data)
+        self.client = ActionClient(
+            self, FollowJointTrajectory, '/arm_controller/follow_joint_trajectory')
+
+    def on_state(self, msg):
+        if len(msg.name) != len(msg.position):
+            return
+        values = dict(zip(msg.name, msg.position))
+        if all(name in values and math.isfinite(values[name]) for name in self.names):
+            self.current = [values[name] for name in self.names]
+            self.received_at = time.monotonic()
+
+    def execute_once(self):
+        if not self.client.wait_for_server(timeout_sec=10.0):
+            raise RuntimeError('Trajectory action server unavailable')
+        deadline = time.monotonic() + 10.0
+        while rclpy.ok() and self.current is None and time.monotonic() < deadline:
+            rclpy.spin_once(self, timeout_sec=0.1)
+        if self.current is None or time.monotonic() - self.received_at > 0.5:
+            raise RuntimeError('Fresh complete joint feedback unavailable')
+        point = JointTrajectoryPoint()
+        point.positions = self.current if self.hold else self.target
+        nanoseconds = round(self.duration * 1_000_000_000)
+        point.time_from_start = Duration(
+            sec=nanoseconds // 1_000_000_000,
+            nanosec=nanoseconds % 1_000_000_000)
+        goal = FollowJointTrajectory.Goal()
+        goal.trajectory.joint_names = self.names
+        goal.trajectory.points = [point]
+        future = self.client.send_goal_async(goal)
+        rclpy.spin_until_future_complete(self, future, timeout_sec=10.0)
+        if not future.done() or future.result() is None:
+            raise RuntimeError('Goal response timed out; inspect controller state')
+        handle = future.result()
+        if not handle.accepted:
+            raise RuntimeError('Controller rejected trajectory')
+        result = handle.get_result_async()
+        rclpy.spin_until_future_complete(self, result, timeout_sec=self.duration + 10.0)
+        if not result.done():
+            cancel = handle.cancel_goal_async()
+            rclpy.spin_until_future_complete(self, cancel, timeout_sec=2.0)
+            raise RuntimeError('Execution timed out; cancellation requested, inspect controller state')
+        outcome = result.result()
+        response = outcome.result
+        if (outcome.status != GoalStatus.STATUS_SUCCEEDED
+                or response.error_code != FollowJointTrajectory.Result.SUCCESSFUL):
+            raise RuntimeError(f'Controller error {response.error_code}: {response.error_string}')
+        self.get_logger().info('Trajectory completed')
+
+
+def main():
+    rclpy.init()
+    node = None
+    try:
+        node = GazeboJointCommand()
+        node.execute_once()
+    finally:
+        if node is not None:
+            node.destroy_node()
+        rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()
+```
+
+```bash
+# 默认保持当前角度，先验证控制链路。此时 Gazebo 应处于运行状态。
+python3 gazebo_joint_command.py --ros-args -p use_sim_time:=true
+
+# 发送规划得到的六轴角度时，增加以下 ROS 参数。
+# -p hold_current:=false -p 'target_positions:=[q1, q2, q3, q4, q5, q6]'
+# q1...q6 必须替换成实际数值；joint_names 参数同步替换为 URDF 关节名。
+```
+
+示例通过 action 接口读取控制器执行结果。关节顺序、时间点及控制接口要求见 [Joint Trajectory Controller 文档](https://control.ros.org/jazzy/doc/ros2_controllers/joint_trajectory_controller/doc/userdoc.html)。Gazebo 暂停期间轨迹不会推进，超时后需检查控制器状态和取消结果。
+
+### 5. 与当前预测抓取算法衔接
+
+建议在 ROS 适配节点中按以下顺序组织闭环。
+
+1. 同步图像、深度与内参，检测标签，计算目标中心和测量协方差。
+2. 使用图像时间戳取得相机外参，将目标转换到基座坐标，并发布 `/capture/target_pose`。
+3. 将采集时刻和基座 X–Z 位置送入 `Estimator.update(t_capture, p_xz, R_xz)`，使用 `Estimator.predict(t_now + horizon)` 获取未来状态。
+4. 复用候选时间窗口与不确定度筛选逻辑，用 i16 六轴 IK、实际关节限制、碰撞检查和可执行轨迹替换台架 IK 与运动学筛选。
+5. 将可执行的六轴轨迹发给 `FollowJointTrajectory`，用关节反馈和 action 状态更新执行进度。重新规划时处理现有目标的替换或取消，避免多个节点同时向同一控制器发送目标。
+
+当前 EKF 使用 `PIVOT=[0, 1.7]`、已知摆长和 X–Z 平面约束。Gazebo 若沿用它，世界、基座、悬点与摆动平面必须与该约定一致；任意三维摆动需要扩展状态和观测模型。`Simulation.control()` 与 MuJoCo 状态读取耦合，迁移时需将 ROS 关节反馈接入规划层。
+
+联调先检查 `/clock` 推进、相机 TF、关节名称与控制器状态，再验证静态轨迹，最后加入摆动目标、遮挡和延迟。抓取评估还需接入接触与吸附反馈。本节验证范围为文档代码语法和接口对照，Gazebo 场景加载、六轴运动与吸附闭环的运行结果待目标环境验证。
