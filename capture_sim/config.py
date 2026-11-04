@@ -32,6 +32,14 @@ class Config:
     camera_lateral_offset: float = -.27
     camera_up_offset: float = .18
 
+    motion_profile: str = "free"
+    initial_speed: float = 0.0
+    disturbance_nm: float = 0.12
+    disturbance_hz: float = 0.7
+    disturbance_noise: float = 0.1
+    compensation_lead: float = 0.04
+    compensation_radius: float = 0.08
+
     def __post_init__(self):
         ranges = {"length": (.35, 1.15), "amplitude_deg": (0, 65),
                   "noise_mm": (0, 20), "latency_ms": (0, 500), "dropout": (0, 1),
@@ -42,6 +50,11 @@ class Config:
                   "angle_tolerance_deg": (1, 30), "seal_time": (.02, 1),
                   "joint_speed": (.1, 5), "joint_accel": (.1, 30),
                   "servo_lead": (0, .3)}
+        ranges.update(initial_speed=(-3, 3), disturbance_nm=(0, .5),
+                      disturbance_hz=(.1, 4), disturbance_noise=(.01, 100),
+                      compensation_lead=(0, .1), compensation_radius=(.01, .15))
+        if self.motion_profile not in {'free', 'driven', 'mixed', 'impulse'}:
+            raise ValueError('Invalid motion_profile')
         ranges.update(camera_lateral_offset=(-.32, -.05), camera_up_offset=(.05, .25))
         for key, (lo, hi) in ranges.items():
             value = getattr(self, key)
@@ -49,14 +62,14 @@ class Config:
                 raise ValueError(f"{key} must be finite and within [{lo}, {hi}]")
         if type(self.seed) is not int or not 0 <= self.seed < 2**32:
             raise ValueError("seed must be an integer in [0, 2**32)")
-        if self.method not in {"reactive", "cv", "ekf"}:
-            raise ValueError("method must be reactive, cv or ekf")
+        if self.method not in {"reactive", "cv", "ekf", "adaptive"}:
+            raise ValueError("method must be reactive, cv, ekf or adaptive")
         if self.observation not in {"position", "image"}:
             raise ValueError("observation must be position or image")
         if self.camera_profile not in {'fixed', 'd405_wrist'}:
             raise ValueError('camera_profile must be fixed or d405_wrist')
-        if self.controller not in {'window', 'tracking'}:
-            raise ValueError('controller must be window or tracking')
+        if self.controller not in {'window', 'tracking', 'compensated'}:
+            raise ValueError('controller must be window, tracking or compensated')
 
     def dict(self):
         return asdict(self)

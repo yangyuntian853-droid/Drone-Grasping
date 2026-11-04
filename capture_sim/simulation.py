@@ -19,6 +19,7 @@ class Simulation:
         self.forecasts = deque()
         self.next_frame = self.next_control = 0.
         self.desired = None
+        self.desired_velocity = None
         self.phase = 'WAITING'
         self.reason = '等待有效观测'
         self.plan = None
@@ -81,11 +82,14 @@ class Simulation:
         t = self.time
         est = self.estimator
         self.plan = None
+        self.desired_velocity = None
         if est.t is None or est.acquisition_count < 4:
             self.phase = 'WAITING'; self.reason = '等待至少 4 帧有效观测'; self.desired = None
             return
         if t-est.t > self.c.max_age:
             self.phase = 'STALE'; self.reason = '观测过期，停止接近'; self.desired = None
+            return
+        if self.c.controller == 'compensated' and self.compensate(t):
             return
         choices = []
         for horizon in (.12, .18, .25, .35, .5, .7):
@@ -129,6 +133,33 @@ class Simulation:
             self.desired = ik(standoff, state['theta'])
             self.phase = 'APPROACH'; self.reason = '尚无可行窗口，跟踪预备位置'
 
+    def compensate(self, t):
+        """Local position/velocity tracking using vision and robot feedback only."""
+        state = self.estimator.predict(t+self.c.compensation_lead)
+        tool, _ = self.world.site('tool')
+        contact = contact_point(state['p'], state['theta'])
+        if (np.linalg.norm(tool-contact) > self.c.compensation_radius
+                or 2*state['sigma'] > self.c.position_tolerance):
+            return False
+        q = ik(wrist_goal(state['p'], state['theta']), state['theta'])
+        later = self.estimator.predict(t+self.c.compensation_lead+.01)
+        next_q = ik(wrist_goal(later['p'], later['theta']), later['theta'])
+        if q is None or next_q is None:
+            return False
+        velocity = wrap(next_q-q)/.01
+        if np.max(np.abs(velocity)) > self.c.joint_speed:
+            return False
+        if self.c.camera_profile == 'd405_wrist' and not self.camera.visible_at_pose(
+                state['p'], state['theta'], self.camera_pose(q)):
+            return False
+        self.desired = q
+        self.desired_velocity = velocity
+        self.plan = {'time': t+self.c.compensation_lead,
+                     'p': contact.tolist(), 'sigma': state['sigma']}
+        self.phase = 'COMPENSATE'
+        self.reason = '近距离视觉位置修正与关节速度前馈'
+        return True
+
     def step(self):
         if self.done:
             return
@@ -148,7 +179,10 @@ class Simulation:
                 self.last_reprojection = reproj
         if t+1e-9 >= self.next_control:
             self.control(); self.next_control = t+.02
-        self.world.step(self.desired)
+        if self.desired_velocity is None:
+            self.world.step(self.desired)
+        else:
+            self.world.step(self.desired, self.desired_velocity)
         t = self.time
         target, tv = self.world.site('target')
         pad, pv = self.world.site('contact_target')
@@ -237,7 +271,7 @@ class Simulation:
             'v_mps': state['v'].tolist(), 'theta_rad': state['theta'],
             'position_covariance_m2': state['cov'].tolist(),
             'valid': self.time-self.estimator.t <= self.c.max_age}
-        return {'t': self.time, 'done': self.done, 'phase': self.phase, 'reason': self.reason,
+        return {'scene_geometry': self.world.scene_geometry(), 't': self.time, 'done': self.done, 'phase': self.phase, 'reason': self.reason,
                 'camera_profile': self.c.camera_profile,
                 'camera_visibility': self.camera.visibility_reason,
                 'estimate': estimate,

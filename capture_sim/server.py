@@ -10,7 +10,12 @@ from .simulation import Simulation
 
 def serve(port=8765, open_browser=False, config=None):
     sim = Simulation(config)
-    html = (Path(__file__).parent/'web'/'index.html').read_bytes()
+    web = Path(__file__).parent / 'web'
+    html = (web / 'index.html').read_bytes()
+    assets = {'/assets/' + name: (web / name).read_bytes() for name in (
+        'scene3d.js', 'vendor/three.module.js', 'vendor/three.core.js',
+        'vendor/OrbitControls.js',
+    )}
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -30,6 +35,7 @@ def serve(port=8765, open_browser=False, config=None):
         def do_GET(self):
             route = self.path.split('?')[0]
             if route == '/': self.send(html, 'text/html; charset=utf-8')
+            elif route in assets: self.send(assets[route], 'text/javascript; charset=utf-8')
             elif route == '/api/state': self.send(sim.snapshot())
             elif route == '/api/camera': self.send(sim.camera.jpeg(), 'image/jpeg')
             elif route == '/api/summary': self.send(sim.summary())

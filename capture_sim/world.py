@@ -59,6 +59,7 @@ class World:
         self.c = config
         self.model = mujoco.MjModel.from_xml_string(model_xml(config))
         self.data = mujoco.MjData(self.model)
+        self.data.qvel[0] = config.initial_speed
         self.data.qpos[0] = np.deg2rad(config.amplitude_deg)
         self.data.qpos[1:] = ik([0., .64] if config.camera_profile == 'd405_wrist' else [-.45, .85], 0.)
         self.command = self.data.qpos[1:].copy()
@@ -67,15 +68,26 @@ class World:
         mujoco.mj_forward(self.model, self.data)
         self.step_max_penetration = 0.
 
-    def step(self, desired):
+    def step(self, desired, feedforward=None):
         if desired is None:
             desired = self.command.copy()
-        dv = np.clip((desired-self.command)*10, -self.c.joint_speed, self.c.joint_speed)
+        velocity = np.zeros(3) if feedforward is None else np.asarray(feedforward)
+        dv = np.clip((desired-self.command)*10 + velocity, -self.c.joint_speed, self.c.joint_speed)
         self.command_velocity += np.clip(dv-self.command_velocity, -self.c.joint_accel*self.c.dt, self.c.joint_accel*self.c.dt)
         self.command = np.clip(self.command+self.command_velocity*self.c.dt, -2.94, 2.94)
         self.data.ctrl[:] = self.command
         self.step_max_penetration = 0.
         for _ in range(10):
+            t = self.data.time
+            torque = 0.
+            if self.c.motion_profile == 'driven':
+                torque = self.c.disturbance_nm*np.sin(2*np.pi*self.c.disturbance_hz*t)
+            elif self.c.motion_profile == 'mixed':
+                torque = self.c.disturbance_nm*(np.sin(2*np.pi*self.c.disturbance_hz*t)
+                    + .35*np.sin(2*np.pi*2.7*self.c.disturbance_hz*t+.7))
+            elif self.c.motion_profile == 'impulse' and 2. <= t < 2.1:
+                torque = self.c.disturbance_nm
+            self.data.qfrc_applied[0] = torque
             mujoco.mj_step(self.model, self.data)
             # Refresh after integration: both measurements and penetration
             # auditing use the current state, including every physics substep.
@@ -88,6 +100,17 @@ class World:
         jac = np.zeros((3, self.model.nv)); rot = np.zeros_like(jac)
         mujoco.mj_jacSite(self.model, self.data, jac, rot, site)
         return self.data.site_xpos[site, [0, 2]].copy(), (jac@self.data.qvel)[[0, 2]]
+
+    def scene_geometry(self):
+        """World-frame MuJoCo geometry for the synchronized browser renderer."""
+        return [dict(
+            name=self.model.geom(i).name or f'geom_{i}',
+            type=mujoco.mjtGeom(int(self.model.geom_type[i])).name.removeprefix('mjGEOM_').lower(),
+            size=self.model.geom_size[i].tolist(),
+            color=self.model.geom_rgba[i].tolist(),
+            position=self.data.geom_xpos[i].tolist(),
+            rotation=self.data.geom_xmat[i].tolist(),
+        ) for i in range(self.model.ngeom)]
 
     def contacts(self):
         """All detected geom contacts, excluding intentional connected-body joins."""

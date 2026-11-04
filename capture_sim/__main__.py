@@ -31,7 +31,7 @@ def benchmark(args):
     for seed in range(args.seeds):
         for method in ('reactive', 'cv', 'ekf'):
             sim = Simulation(Config(method=method, seed=seed, observation=args.observation, duration=args.duration,
-                                    camera_profile=args.camera_profile, controller=args.controller))
+                                    camera_profile=args.camera_profile, controller=args.controller, motion_profile=args.motion_profile, initial_speed=args.initial_speed))
             while not sim.done: sim.step()
             save_run(sim, root/f'{method}_{seed}')
             results.append(sim.summary())
@@ -52,26 +52,28 @@ def benchmark(args):
 def main():
     parser = argparse.ArgumentParser(description='Swinging payload capture lab')
     parser.add_argument('command', choices=['serve', 'run', 'benchmark', 'viewer', 'render'], nargs='?', default='serve')
-    parser.add_argument('--method', choices=['reactive', 'cv', 'ekf'], default='ekf')
+    parser.add_argument('--method', choices=['reactive', 'cv', 'ekf', 'adaptive'], default='ekf')
     parser.add_argument('--observation', choices=['image', 'position'], default='image')
     parser.add_argument('--camera-profile', choices=['fixed', 'd405_wrist'], default='fixed')
-    parser.add_argument('--controller', choices=['window', 'tracking'], default='window')
+    parser.add_argument('--controller', choices=['window', 'tracking', 'compensated'], default='window')
     parser.add_argument('--duration', type=float, default=12.)
     parser.add_argument('--seeds', type=int, default=3)
     parser.add_argument('--port', type=int, default=8765)
     parser.add_argument('--open-browser', action='store_true')
     parser.add_argument('--output', default='outputs/demo')
+    parser.add_argument('--motion-profile', choices=['free', 'driven', 'mixed', 'impulse'], default='free')
+    parser.add_argument('--initial-speed', type=float, default=0.)
     args = parser.parse_args()
     if args.command == 'serve':
         from .server import serve
         serve(args.port, args.open_browser, Config(camera_profile=args.camera_profile,
-              controller=args.controller, method=args.method, observation=args.observation,
+              controller=args.controller, motion_profile=args.motion_profile, initial_speed=args.initial_speed, method=args.method, observation=args.observation,
               duration=args.duration)); return
     if args.command == 'benchmark':
         if not 1 <= args.seeds <= 100: parser.error('--seeds must be 1..100')
         benchmark(args); return
     sim = Simulation(Config(method=args.method, observation=args.observation, duration=args.duration,
-                            camera_profile=args.camera_profile, controller=args.controller))
+                            camera_profile=args.camera_profile, controller=args.controller, motion_profile=args.motion_profile, initial_speed=args.initial_speed))
     if args.command == 'viewer':
         import mujoco.viewer
         with mujoco.viewer.launch_passive(sim.world.model, sim.world.data) as viewer:
