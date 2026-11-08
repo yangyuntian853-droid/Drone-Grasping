@@ -7,6 +7,7 @@ class Config:
     length: float = 0.8
     amplitude_deg: float = 25.0
     noise_mm: float = 3.0
+    pixel_noise_px: float = .2
     latency_ms: float = 100.0
     dropout: float = 0.05
     occlusion_start: float = 4.0
@@ -25,13 +26,16 @@ class Config:
     angle_tolerance_deg: float = 12.0
     seal_time: float = 0.10
     joint_speed: float = 2.5
-    joint_accel: float = 10.0
+    joint_accel: float | None = None
     camera_profile: str = "fixed"
     controller: str = "window"
     servo_lead: float = .22
     camera_lateral_offset: float = -.27
     camera_up_offset: float = .18
 
+    workspace: str = "planar"
+    vibration_hz: float = 3.0
+    vibration_force: float = 0.0
     motion_profile: str = "free"
     initial_speed: float = 0.0
     disturbance_nm: float = 0.12
@@ -41,6 +45,8 @@ class Config:
     compensation_radius: float = 0.08
 
     def __post_init__(self):
+        if self.joint_accel is None:
+            object.__setattr__(self, 'joint_accel', 20.0 if self.workspace == 'spatial' else 10.0)
         ranges = {"length": (.35, 1.15), "amplitude_deg": (0, 65),
                   "noise_mm": (0, 20), "latency_ms": (0, 500), "dropout": (0, 1),
                   "duration": (1, 120), "fps": (5, 120), "dt": (.001, .01),
@@ -50,6 +56,11 @@ class Config:
                   "angle_tolerance_deg": (1, 30), "seal_time": (.02, 1),
                   "joint_speed": (.1, 5), "joint_accel": (.1, 30),
                   "servo_lead": (0, .3)}
+        if self.workspace == 'spatial' and self.observation != 'image':
+            raise ValueError('Spatial mode requires image observations for target orientation')
+        if self.workspace not in {'planar', 'spatial'}:
+            raise ValueError('workspace must be planar or spatial')
+        ranges.update(vibration_hz=(2, 8), vibration_force=(0, 10), pixel_noise_px=(0, 3))
         ranges.update(initial_speed=(-3, 3), disturbance_nm=(0, .5),
                       disturbance_hz=(.1, 4), disturbance_noise=(.01, 100),
                       compensation_lead=(0, .1), compensation_radius=(.01, .15))

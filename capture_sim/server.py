@@ -38,6 +38,9 @@ def serve(port=8765, open_browser=False, config=None):
             elif route in assets: self.send(assets[route], 'text/javascript; charset=utf-8')
             elif route == '/api/state': self.send(sim.snapshot())
             elif route == '/api/camera': self.send(sim.camera.jpeg(), 'image/jpeg')
+            elif route == '/api/vacuum':
+                state = sim.snapshot()
+                self.send({'command': state.get('vacuum_command', {'enabled': False, 'mode': 'simulation', 'hardware_connected': False}), 'pressure_kpa': state.get('pressure_kpa'), 'phase': sim.phase})
             elif route == '/api/summary': self.send(sim.summary())
             elif route == '/api/log.csv':
                 output = io.StringIO()

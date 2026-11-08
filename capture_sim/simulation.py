@@ -8,6 +8,12 @@ from .world import World
 
 
 class Simulation:
+    def __new__(cls, config=None):
+        if config is not None and config.workspace == 'spatial':
+            from .spatial import SpatialSimulation
+            return SpatialSimulation(config)
+        return super().__new__(cls)
+
     def __init__(self, config=None):
         self.c = config or Config()
         self.world = World(self.c)

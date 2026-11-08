@@ -9,7 +9,9 @@ from .handeye import camera_point_to_base, rigid_transform
 
 
 class TagCamera:
-    def __init__(self, profile='fixed'):
+    def __init__(self, profile='fixed', spatial=False, pixel_noise_px=.2):
+        self.spatial = spatial
+        self.pixel_noise_px = pixel_noise_px
         self.profile = profile
         self.K = np.array([[620., 0, 320], [0, 620., 240], [0, 0, 1]])
         self.C = np.array([0., -2., 1.0])
@@ -23,6 +25,8 @@ class TagCamera:
             # 60 mm tag on the FRONT surface of the 130 x 50 x 130 mm box.
             self.corners = np.array([[-.03, -.025, .03], [.03, -.025, .03],
                                      [.03, -.025, -.03], [-.03, -.025, -.03]])
+        if spatial:
+            self.corners = np.array([[-.03,-.025,.03],[.03,-.025,.03],[.03,-.025,-.03],[-.03,-.025,-.03]])
         self.visibility_reason = 'not_sampled'
         self.last_depth = None
         self.depth_image = None
@@ -38,9 +42,14 @@ class TagCamera:
         self.C, self.Rcw = T[:3, 3].copy(), T[:3, :3].T.copy()
 
     def project(self, p, theta):
-        c, s = np.cos(theta), np.sin(theta)
-        R = np.array([[c, 0, -s], [0, 1, 0], [s, 0, c]])
-        world = self.corners@R.T+np.array([p[0], 0., p[1]])
+        if self.spatial:
+            R = np.asarray(theta)
+            center = np.asarray(p)
+        else:
+            c, s = np.cos(theta), np.sin(theta)
+            R = np.array([[c, 0, -s], [0, 1, 0], [s, 0, c]])
+            center = np.array([p[0], 0., p[1]])
+        world = self.corners@R.T+center
         camera = (world-self.C)@self.Rcw.T
         if np.any(camera[:, 2] <= 0):
             return world, camera, None
@@ -81,9 +90,17 @@ class TagCamera:
                 cv2.fillConvexPoly(mask, np.round(uv).astype(np.int32), 1)
                 self.depth_image = np.where(mask, np.maximum(.001, self.last_depth +
                     rng.normal(0, max(noise_m, .001), mask.shape)), 0.)
-            # Controlled corner perturbation; equivalent scale in meters at 2 m.
+            if self.spatial and self.profile == 'd405_wrist':
+                # Intersect rectified camera rays with the actual tag plane.
+                normal = np.cross(camera[1]-camera[0], camera[3]-camera[0])
+                yy, xx = np.indices((480,640))
+                rays = np.stack([(xx-self.K[0,2])/self.K[0,0], (yy-self.K[1,2])/self.K[1,1], np.ones_like(xx)], axis=-1)
+                denom = rays@normal
+                depth = (normal@camera[0])/np.where(abs(denom)>1e-9,denom,np.nan)
+                self.depth_image = np.where(mask, depth+rng.normal(0,max(noise_m,.0003),depth.shape),0.)
+            # RGB corner noise and depth noise have separate units in spatial mode.
             scale = 620/2 if self.profile == 'fixed' else self.K[0, 0]/self.last_depth
-            uv += rng.normal(0, noise_m*scale, (4, 2))
+            uv += rng.normal(0, self.pixel_noise_px if self.spatial else noise_m*scale, (4, 2))
             H = cv2.getPerspectiveTransform(np.float32([[0,0],[159,0],[159,159],[0,159]]), uv.astype(np.float32))
             image = cv2.warpPerspective(self.marker, H, (640, 480), borderValue=238)
         self.last_image = image
@@ -104,6 +121,8 @@ class TagCamera:
         if self.profile == 'd405_wrist' and not .07 <= tvec[2, 0] <= .55:
             return None
         sigma = max(.004, noise_m, error*(2/620 if self.profile == 'fixed' else tvec[2, 0]/self.K[0, 0]))
+        if self.spatial:
+            sigma = max(.001, noise_m, error*tvec[2,0]/self.K[0,0])
         T = np.eye(4); T[:3, :3] = self.Rcw.T; T[:3, 3] = self.C
         center = tvec[:, 0]
         if self.profile == 'd405_wrist':
@@ -114,8 +133,32 @@ class TagCamera:
             surface = robust_depth_point(self.depth_image, center_uv, self.K)
             if surface is None: return None
             rotation, _ = cv2.Rodrigues(rvec)
+            if self.spatial:
+                # Fit the RGB-D plane, avoiding single-planar-tag pose ambiguity.
+                mask = np.zeros(self.depth_image.shape, np.uint8)
+                cv2.fillConvexPoly(mask, np.round(uv).astype(np.int32), 1)
+                mask = cv2.erode(mask, np.ones((5,5),np.uint8))
+                yy, xx = np.where((mask > 0) & (self.depth_image > .07) & (self.depth_image < .5))
+                if len(xx) < 40: return None
+                stride = max(1,len(xx)//600)
+                xx, yy = xx[::stride], yy[::stride]
+                zz = self.depth_image[yy,xx]
+                points = np.column_stack([(xx-self.K[0,2])*zz/self.K[0,0],(yy-self.K[1,2])*zz/self.K[1,1],zz])
+                origin = np.mean(points,axis=0)
+                normal = np.linalg.svd(points-origin,full_matrices=False)[2][-1]
+                rays = np.column_stack([(uv[:,0]-self.K[0,2])/self.K[0,0],(uv[:,1]-self.K[1,2])/self.K[1,1],np.ones(4)])
+                lifted = rays*((normal@origin)/(rays@normal))[:,None]
+                x_axis = lifted[1]-lifted[0]; x_axis /= np.linalg.norm(x_axis)
+                z_axis = lifted[0]-lifted[3]; z_axis -= x_axis*(z_axis@x_axis); z_axis /= np.linalg.norm(z_axis)
+                rotation = np.column_stack([x_axis,np.cross(z_axis,x_axis),z_axis])
+                ray = np.array([(center_uv[0]-self.K[0,2])/self.K[0,0],(center_uv[1]-self.K[1,2])/self.K[1,1],1.])
+                surface = ray*(normal@origin)/(normal@ray)
+                sigma = max(.001, noise_m/np.sqrt(len(xx)), error*surface[2]/self.K[0,0])
             center = surface - rotation@np.array([0., -.025, 0.])
         world, cov = camera_point_to_base(center, np.eye(3)*sigma**2, T)
+        if self.spatial:
+            if self.profile != 'd405_wrist': rotation, _ = cv2.Rodrigues(rvec)
+            return world, cov, self.Rcw.T@rotation, error
         return world[[0, 2]], cov[np.ix_([0, 2], [0, 2])], error
 
     def jpeg(self):
