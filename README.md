@@ -1,11 +1,43 @@
 # 摆动配重视觉预测与拦截实验室
 
-当前交付是可在 Mac 上运行的研究原型：MuJoCo 配重动力学、通用三关节平面机械臂、合成相机图像检测、延迟补偿、运动预测、候选接触时刻选择，以及浏览器可视化。对应项目的悬挂配重台架阶段。
+当前版本支持 Mac 本机运行的 AUBO i16 六轴空间抓取研究仿真，包含球摆配重、腕部合成 RGB-D 图像、XYZ 预测、分阶段接近、模拟吸盘密封与保持，以及同步浏览器三维视图。三关节 X–Z 台架保留为平面模式。
+
+## 最新空间算法结构
+
+```mermaid
+flowchart TD
+    A[腕部合成 RGB-D 与采集时间戳] --> B[标签检测与深度平面拟合]
+    B --> C[世界坐标 XYZ、姿态与测量协方差]
+    C --> D[球摆 EKF / 周期振动 / 局部趋势预测]
+    D --> E[保持间距、匹配速度、法向接近]
+    E --> F[i16 六轴 IK 与关节伺服]
+    F --> G[MuJoCo 刚体与碰撞计算]
+    G --> A
+    E --> H[吸盘触发与负压确认]
+    H --> I[承载检查与持续保持]
+    I -->|脱附后重试| E
+    G --> J[Three.js 三维显示与统计]
+```
+
+| 模块 | 当前实现 | 代码入口 |
+| --- | --- | --- |
+| 三维视觉 | 标签角点、PnP 校验、RGB-D 平面拟合、采集时刻坐标转换 | `capture_sim/vision.py` |
+| 预测与微振识别 | 六维 XYZ 位置速度 EKF，约 1.5 秒窗口搜索 2–8 Hz 周期分量，根据运动一致性选择预测分支 | `capture_sim/spatial.py` 中的 `SpatialEstimator` |
+| 接近与吸附决策 | 约 80 mm 预接近间距，速度匹配、法向对齐、不确定度与持续时间联合门限 | `SpatialSimulation.control()` |
+| 六轴执行 | 官方历史 i16 参数、阻尼最小二乘 IK、速度前馈、限速限加速度及力矩限制 | `capture_sim/aubo.py`、`SpatialWorld` |
+| 密封与保持 | 独立几何密封检查、模拟负压、有限承载吸附约束及脱附重试 | `SpatialSimulation.step()` |
+| 显示与接口 | 同步三维场景、状态查询、模拟阀状态与日志导出 | `capture_sim/server.py`、`capture_sim/web/` |
+
+默认视觉采样为 30 Hz，控制更新约 50 Hz，仿真外层步长为 5 ms，每步执行 10 个物理子步。控制使用当前时刻之后 25 ms 的预测，页面另统计接触前的 200 ms 预测误差。观测超过 250 ms 或有效样本不足时进入重新观察阶段。
+
+最新批次的 39 组与追加种子的 12 组均完成模拟持续保持，累计记录 4 次脱附后重试，最大数值穿透约 1.98 mm。研究贡献可围绕摆动与微振预测、联合接近判据和吸附恢复闭环展开，独立贡献及原创性仍需文献比对、消融实验与实机验证。详细参数、统计口径和限制见文末“六轴模型与闭环修复验证”。
 
 ## 直接启动
 
-首次下载后，请先按下方“环境重建”创建 `.venv` 并安装依赖。完成后可在 macOS Finder 中双击：
+首次下载后，请先按下方“环境重建”创建 `.venv` 并安装依赖。完成后可在 macOS Finder 中双击启动脚本。
 
+- `启动D405腕部实验.command` 打开 http://127.0.0.1:8766 的 i16 六轴空间实验。再次双击会重启本项目服务并加载最新代码。
+- `启动D405三维仿真.command` 打开 i16 空间实验的 MuJoCo 原生三维窗口。
 - `启动实验.command`：启动本地服务并打开 http://127.0.0.1:8765 。点击「开始」运行；修改参数后点击「应用并重置」。
 - `启动三维仿真.command`：打开 MuJoCo 原生三维窗口，运行 30 秒仿真并保存日志。
 
@@ -20,7 +52,7 @@
 python3.12 -m venv .venv
 .venv/bin/python -m pip install -r requirements-lock.txt
 chmod +x ./*.command
-.venv/bin/python -m capture_sim serve --open-browser
+.venv/bin/python -m capture_sim serve --workspace spatial --camera-profile d405_wrist --port 8766 --open-browser
 ```
 
 `requirements-lock.txt` 固定本次测试的依赖版本；包含 pytest。新平台若某个锁定版本没有 wheel，需重新选择兼容依赖并执行测试。项目声明在 `pyproject.toml`；也可使用 `pip install -e '.[test]'` 安装。
@@ -38,9 +70,9 @@ requirements-lock.txt   已验证环境的依赖版本
 outputs/                运行时生成的轨迹、图像和统计
 ```
 
-代码上传包含源码、测试、实验脚本和启动说明。虚拟环境、缓存、生成的实验输出与独立 Word 文档保留在本机。文中 `outputs/` 下的结果路径可通过对应实验命令重新生成。
+代码上传包含源码、测试、实验脚本和启动说明。虚拟环境、缓存、生成的实验输出与独立 Word 文档保留在本机。新版 `results.json`、`holdout.json` 和源码校验值可通过空间验证脚本重新生成。历史结果路径对应各阶段实验，`before.json` 为本机保留的修复前快照。
 
-上传前回归验证通过 23 项测试，执行命令为 `.venv/bin/python -m pytest -q`。
+当前版本回归验证通过 44 项测试，执行命令为 `.venv/bin/python -m pytest -q`。
 
 ## 常用命令
 
@@ -48,8 +80,8 @@ outputs/                运行时生成的轨迹、图像和统计
 # 自动测试
 .venv/bin/python -m pytest -q
 
-# 完整图像链路，无窗口运行，保存结果
-.venv/bin/python -m capture_sim run --observation image --output outputs/demo
+# i16 空间抓取，无窗口运行，保存结果
+.venv/bin/python -m capture_sim run --workspace spatial --camera-profile d405_wrist --output outputs/demo
 
 # 只验证估计与控制，不经过图像检测
 .venv/bin/python -m capture_sim run --observation position --output outputs/position
@@ -66,7 +98,7 @@ MPLCONFIGDIR=/tmp/capture-lab-mpl .venv/bin/python -m capture_sim benchmark --se
 
 面板可以设置摆长、摆幅、噪声尺度、观测延迟、随机丢帧、连续遮挡、算法、观测模式和随机种子。其他参数在 `capture_sim/config.py`；也可直接使用 `Simulation(Config(...))` 编写实验。
 
-## 算法与数据流
+## 平面模式算法与数据流
 
 1. **独立物理真值**：MuJoCo 计算重力及刚体接触下的摆动，包含杆与配重自身惯量；估计器采用近似点质量单摆模型，二者并非同一个积分器。悬点固定，运动限定在 X–Z 平面。
 2. **图像观测**：已知标定的合成针孔相机渲染 18 cm AprilTag 图案，OpenCV ArUco 检测器使用 `DICT_APRILTAG_36h11` 字典，再通过 PnP 估计标记中心三维位置。相机外参把位置变换到基座坐标系。这里不是 AprilTag 3 原生检测实现。
@@ -78,7 +110,7 @@ MPLCONFIGDIR=/tmp/capture-lab-mpl .venv/bin/python -m capture_sim benchmark --se
 
 控制器不读取目标真值；真值仅参与生成合成观测、显示及离线评分。机器人自身关节状态是控制器可用的本体反馈。
 
-## 输出与接口
+## 平面模式输出与接口
 
 每次 CLI 实验目录包含：
 
@@ -137,7 +169,7 @@ MPLCONFIGDIR=/tmp/capture-lab-mpl .venv/bin/python -m capture_sim benchmark --se
 - 预测评分从第 1 秒后开始，仅在新鲜观测下发布预测；报告有效样本数，实验结束前来不及评分的预测不计入。
 - 合成结果不代表真实相机精度或实机吸附成功率，吸附判定仍需未来接入负压与接触传感器。
 
-## 明确的模型边界与后续接入
+## 早期平面模式的模型边界与后续接入
 
 本版不包含真实相机采集与标定程序、双目联合估计、目标自转/柔性机翼状态、自由飞行无人机模型、真实机械臂驱动、全局碰撞规划、急停控制或负压反馈。MuJoCo 中目标、机械臂、支架与地面的刚体碰撞开启，抓取参考点为配重底面，工具参考点为吸盘杯口；没有真空密封、剥离、载荷接管和回收动力学。因此不能将接触事件称为完整吸附回收成功。
 
@@ -157,7 +189,7 @@ MPLCONFIGDIR=/tmp/capture-lab-mpl .venv/bin/python -m capture_sim benchmark --se
 
 依赖参考：[MuJoCo Python](https://mujoco.readthedocs.io/en/stable/python.html)、[OpenCV](https://github.com/opencv/opencv)、[AprilTag](https://github.com/AprilRobotics/apriltag)。本项目不声称已验证研究新颖性。
 
-## D405 腕部相机 / AUBO i16 迁移试验（2026-11-04）
+## 历史平面腕部迁移试验（2026-11-04）
 
 已确认选型为 **AUBO i16 + 腕部 RealSense D405**。新增模式仍使用原来的三关节平面物理台架，**未导入 i16 六轴运动学、动力学或控制器，也不会向机器人发送运动命令**。它用于检查腕部视觉与控制策略，不用于证明 i16 的可达性、负载能力或实机成功率。
 
@@ -247,7 +279,7 @@ python -c "import rclpy; from capture_sim.estimation import Estimator"
 
 ### 2. 模型与接口约定
 
-Gazebo 场景需先准备对应 i16 的 URDF/Xacro、网格、惯量、碰撞体、关节限制及世界文件。模型来源可从 [AUBO 官方模型库](https://github.com/AuboRobot/aubo_description) 查起，并核对实际硬件版本及 i16 支持情况。当前 `capture_sim/geometry.py` 的 IK 面向三关节台架；i16 适配层需提供六轴 FK/IK、TCP 偏置和轨迹限速。
+Gazebo 场景需先准备对应 i16 的 URDF/Xacro、网格、惯量、碰撞体、关节限制及世界文件。模型来源可从 [AUBO 官方模型库](https://github.com/AuboRobot/aubo_description) 查起，并核对实际硬件版本及 i16 支持情况。`capture_sim/aubo.py` 已提供 MuJoCo i16 参考模型的六轴 IK，`capture_sim/geometry.py` 保留平面台架 IK。Gazebo 适配时需将模型、关节反馈、TCP 偏置与轨迹限速接入 ROS 控制链。
 
 下表中的话题和坐标名称为本节约定。接入时让模型、控制器和节点统一使用这些名称，或明确配置重映射。
 
@@ -428,15 +460,15 @@ python3 gazebo_joint_command.py --ros-args -p use_sim_time:=true
 
 1. 同步图像、深度与内参，检测标签，计算目标中心和测量协方差。
 2. 使用图像时间戳取得相机外参，将目标转换到基座坐标，并发布 `/capture/target_pose`。
-3. 将采集时刻和基座 X–Z 位置送入 `Estimator.update(t_capture, p_xz, R_xz)`，使用 `Estimator.predict(t_now + horizon)` 获取未来状态。
-4. 复用候选时间窗口与不确定度筛选逻辑，用 i16 六轴 IK、实际关节限制、碰撞检查和可执行轨迹替换台架 IK 与运动学筛选。
+3. 空间模式使用 `SpatialEstimator(Config(workspace="spatial"))`，调用 `update(t_capture, position_xyz, covariance_xyz, rotation_matrix)`，再通过 `predict(t_now + horizon)` 获取未来位置、速度、姿态和不确定度。进入估计器前统一到与悬点定义一致的仿真世界坐标系。
+4. 复用分阶段接近与不确定度筛选逻辑，将法兰目标接入与实际硬件版本一致的六轴 IK、关节限制和碰撞规划器。
 5. 将可执行的六轴轨迹发给 `FollowJointTrajectory`，用关节反馈和 action 状态更新执行进度。重新规划时处理现有目标的替换或取消，避免多个节点同时向同一控制器发送目标。
 
-当前 EKF 使用 `PIVOT=[0, 1.7]`、已知摆长和 X–Z 平面约束。Gazebo 若沿用它，世界、基座、悬点与摆动平面必须与该约定一致；任意三维摆动需要扩展状态和观测模型。`Simulation.control()` 与 MuJoCo 状态读取耦合，迁移时需将 ROS 关节反馈接入规划层。
+空间估计器采用世界悬点 `[0, 0, 1.7] m` 和已知摆长，输出 `world_xyz`。ROS 消息若采用 `base_link`，需通过 TF 转换坐标、旋转矩阵及协方差，并核对基座安装偏置。`SpatialSimulation.control()` 和六轴 IK 使用 MuJoCo 的状态及雅可比接口，迁移时需提供 ROS 关节反馈与对应运动学接口。
 
 联调先检查 `/clock` 推进、相机 TF、关节名称与控制器状态，再验证静态轨迹，最后加入摆动目标、遮挡和延迟。抓取评估还需接入接触与吸附反馈。本节验证范围为文档代码语法和接口对照，Gazebo 场景加载、六轴运动与吸附闭环的运行结果待目标环境验证。
 
-## 多运动状态与抓取微晃补偿
+## 平面模式多运动状态与抓取微晃补偿
 
 新增 `adaptive` 估计方法和 `compensated` 控制策略，可在网页选择，或通过下面命令运行。
 
@@ -492,3 +524,91 @@ python3 gazebo_joint_command.py --ros-args -p use_sim_time:=true
 后端将每个 MuJoCo geom 的形状、尺寸、颜色、世界位置及旋转矩阵加入 `/api/state` 和 `/api/step` 返回值的 `scene_geometry`。前端据此绘制物理模型，并叠加预测轨迹、历史轨迹、视觉测量与候选接触点。修改摆长或相机布置后，重置会更新三维几何。
 
 渲染使用本地打包的 Three.js 0.180.0 与 OrbitControls，许可证在 `capture_sim/web/vendor/THREE-LICENSE.txt`。运行时从本机服务加载资源。浏览器需要支持 WebGL，加载失败时页面会显示原因并切换二维视图。
+
+
+## XYZ 空间识别、振动补偿与模拟吸盘
+
+双击 `启动D405腕部实验.command` 现在默认进入 `spatial` 空间模式。网页提供“工作空间”切换，X–Z 旧台架可继续选择。命令行入口如下。
+
+```bash
+.venv/bin/python -m capture_sim serve --workspace spatial --camera-profile d405_wrist --port 8766 --open-browser
+.venv/bin/python -m capture_sim run --workspace spatial --camera-profile d405_wrist --vibration-hz 3 --vibration-force 3 --duration 12 --output outputs/spatial-vibration
+```
+
+空间模式保留视觉测量的 XYZ 和目标旋转矩阵，通过采集时刻相机外参转换到仿真世界坐标系。`frame_id` 为 `world_xyz`。物理模型采用球关节悬挂配重，允许两个方向摆动及旋转，配重局部三轴弹性关节承受周期激振力。D405 合成深度使用相机射线与标记平面的交点计算，识别继续经过角点检测、PnP 和深度校验。
+
+预测器通过六维位置与速度 EKF 传播球摆动力学，并在约 1.5 秒观测窗口中搜索 2–8 Hz 可辨振动。仅在残差明显改善、振幅超过测量噪声且小于 8 mm 且至少覆盖 2.5 个周期时输出频率和三轴振幅，低采样率进一步限制搜索带宽。`0 Hz` 表示当前未获得可信振动识别。姿态以测量旋转矩阵及有界角速度短时外推。视觉噪声、遮挡和采样带宽会限制微振识别能力。
+
+空间执行模型已替换为 AUBO i16 六转动关节链，采用官方 URDF 的关节原点、轴向、范围、惯量与力矩上限。几何显示和碰撞采用胶囊体近似。阻尼最小二乘 IK 计算法兰位姿，关节伺服执行限速、限加速度与速度前馈。空间模式使用独立估计器和控制器，网页中的平面预测方法和控制策略选项在空间模式下禁用。
+
+### 吸盘启动与反馈
+
+启动条件同时检查视觉新鲜度、预测不确定度、工作空间、杯口到预测接触点的三维距离小于 12 mm、相对速度小于 0.15 m/s、法向偏差小于 8°、两倍位置标准差小于 15 mm、可辨振幅小于 8 mm，并要求条件持续至少 60 ms。满足后将 `vacuum_on` 置为真。接近阶段条件失效、观测过期或实验结束时关闭模拟阀。密封确认后进入保持阶段，依据模拟负压与承载力维持吸附。负压按独立几何密封条件生成，低于 -40 kPa 持续配置的 `seal_time` 后才记录吸附条件成立。
+
+`/api/state` 提供 `target_xyz`、`tool_xyz`、`estimate.p_m`、`estimate.rotation_matrix`、`estimate.angular_velocity_rad_s`、`vibration_hz`、`vibration_amplitude_mm`、`vacuum_command` 和 `pressure_kpa`。三维轨迹使用完整 XYZ，二维视图仅作投影。`GET /api/vacuum` 返回当前模拟阀指令与负压。
+
+已确认实机吸盘使用外部 PLC 或真空发生器。当前指令包含 `mode=simulation`、`device=external_plc`、`hardware_connected=false`。接入设备前需补充型号、通讯协议、IP/端口、阀启停地址与负压反馈地址，适配层应区分模拟指令与实机命令，并实现通讯失联关阀及真实反馈确认。当前压力由仿真生成，密封后以带承载限制的软焊接约束模拟保持。真实负压反馈、漏气、剥离和回收动作仍需接入与验证。
+
+### 空间验证范围
+
+新增测试检查三轴频率识别与未来位置、图像链路保留非零 Y 与三维姿态、XYZ 真实运动、静止目标自动启动和模拟负压确认、丢帧关闭阀及有限穿透。本次修复的批量结果、安装假设与适用范围见下节。
+
+## 六轴模型与闭环修复验证（2026-11-08）
+
+### 模型与控制修复
+
+- `capture_sim/models/aubo_i16.json` 保存六个关节的来源参数及 URDF blob 校验值。MuJoCo 显式采用弧度，六个转动关节的范围、质量、质心、惯量和执行器力矩上限来自官方 `aubo_i16.urdf`。官方仓库把该文件列为历史 i16 型号，实际设备版本还需与 i16_30 等型号核对。碰撞和显示使用胶囊体近似。来源见 [AUBO 官方 URDF](https://github.com/AuboRobot/aubo_description/blob/main/urdf/aubo_i16.urdf) 和 [官方型号说明](https://github.com/AuboRobot/aubo_description/blob/main/README.md)。
+- 仿真基座设置为世界坐标 `[0.36, -0.48, 0.20] m`，悬点为 `[0, 0, 1.70] m`。这个安装位置用于避开主要摆动路径附近的关节不良姿态。观察高度随摆长调整。相机相对腕部偏置为 `[0, -0.27, 0.18] m`，沿用研究支架配置。以上位置均属于本次仿真假设。
+- RGB 角点噪声单独使用 `pixel_noise_px`，默认 0.2 px。`noise_mm` 控制合成深度噪声，默认 3 mm。原先将深度毫米噪声直接映射到角点，导致图像扭曲、漏检和姿态跳变。现在使用标签内部的深度平面拟合恢复姿态，仍保留角点检测、PnP 和重投影检查。合成噪声采用独立采样，实际 D405 的空间相关误差、反光、深度空洞和标定偏差仍需要实测建模。
+- 六维位置与速度 EKF 使用重力、离心约束和阻尼传播球摆状态，按采集时间更新，再向当前控制时刻预测。可辨周期振动采用带正弦、余弦项的局部拟合预测。视觉过期、预测不确定度超限或 IK 无解时关闭接近阶段的阀指令。
+- 接近阶段先保持约 80 mm 法向间距，检查切向误差、速度匹配和法向角度，再以受限速度收拢间距。圆形吸盘保持法向对齐，并稳定绕法向的转角。六轴 IK 使用独立计算状态，求解过程保留物理仿真状态。
+- 空间模式默认关节参考速度上限为 2.5 rad/s，参考加速度为 20 rad/s²，并按官方逐轴速度上限裁剪。执行器仍受官方力矩上限约束。20 rad/s²、伺服增益和重力补偿属于仿真控制配置，需要通过实机响应辨识确定。显式传入的 `joint_accel` 会生效，平面模式默认值仍为 10 rad/s²。网页增加了加速度与角点噪声调节项。
+
+### 密封、保持与统计口径
+
+阀启动继续要求三维距离、相对速度、法向、视觉新鲜度和不确定度门限同时满足。模拟压力还独立检查实际几何密封及实际相对速度。压力低于 -40 kPa 且密封持续至少 0.1 秒后，才建立当前相对位姿下的吸附约束，避免物体瞬移。
+
+保持阶段减速保持六轴姿态，承载力按 `0.5 × 负压 × 吸盘面积` 计算，力矩容量使用承载力乘以 30 mm 杯口半径。超载、负压不足或阀关闭会释放约束并记录脱附，随后允许再次接近。吸附约束采用 MuJoCo 的软焊接约束，实际剥离、漏气和柔性唇边仍需更详细模型。实现依据见 [MuJoCo equality/weld 文档](https://mujoco.readthedocs.io/en/stable/XMLreference.html#equality-weld)。
+
+`capture_condition_met` 表示曾经完成密封确认。`hold_success` 要求最近一次连续保持至少 1 秒，并持续到实验结束。`seal_losses` 保留中途脱附次数。结束时关闭模拟输出并冻结实验结果。保持阶段通过负压与承载反馈维持吸附，短暂视觉遮挡不会触发一次新的抓取动作。
+
+### 批量结果
+
+基础对照采用 5°、15°、25° 摆幅，随机种子 0、7、19，每次运行 8 秒。修复前 9 组均未满足密封条件，修复后 9 组全部完成持续保持。此次同时修改了模型、合成视觉噪声、预测器与控制器，这组数据反映整套修复效果。
+
+扩展批次采用同样的 3 个种子，除基础对照外每组运行 12 秒。默认深度噪声 3 mm、角点噪声 0.2 px、延迟 100 ms、丢帧率 5%，第 4 秒遮挡 0.3 秒。初始速度场景为 0.5 rad/s，视觉退化场景为深度噪声 5 mm、延迟 150 ms、丢帧率 10%。短时冲击施加在 2–2.1 秒，该组参数下发生于首次吸附之后，因此这组验证覆盖吸附后的抗冲击保持。
+
+| 场景 | 持续保持通过 | 首次密封时间范围 / s |
+| --- | --- | --- |
+| 5° 自由摆动 | 3/3 | 1.63–1.66 |
+| 15° 自由摆动 | 3/3 | 1.70–1.71 |
+| 25° 自由摆动 | 3/3 | 1.79–1.84 |
+| 35° 自由摆动 | 3/3 | 6.12–6.15 |
+| 周期外力 | 3/3 | 7.44–8.86 |
+| 多频外力 | 3/3 | 8.04–8.08 |
+| 短时冲击 | 3/3 | 1.79–1.84 |
+| 3 Hz、1 N 激振 | 3/3 | 1.91–1.91 |
+| 3 Hz、3 N 激振 | 3/3 | 2.81–8.55 |
+| 6 Hz、1 N 激振 | 3/3 | 1.86–1.98 |
+| 非零初始速度 | 3/3 | 2.11–2.12 |
+| 视觉退化 | 3/3 | 1.77–1.97 |
+| 45° 摆动压力测试 | 3/3 | 4.08–7.39 |
+
+扩展批次共通过 39/39。追加种子 3、11、23、41，对 25° 自由摆动、多频外力和 3 Hz、3 N 激振再运行 12 组，全部完成保持。两批合计 51/51。
+
+默认 25°、种子 7 的首次密封时间约为 1.825 秒，12 秒实验结束时连续保持约 10.18 秒。基础 25° 场景的 200 ms 预测 RMSE 均值约为 1.45 mm。强扰动和失去观测后的恢复阶段误差较大，扩展批次中 35° 场景的同一指标约为 148.71 mm。统计中保留这些预测误差。
+
+51 组实验累计记录 4 次中途脱附，最终均重新完成保持。所有物理子步中的最大数值穿透约为 1.98 mm。最大逐轴实际速度约为 `[2.968, 3.027, 3.915, 3.088, 2.889, 2.701] rad/s`，均低于来源模型的逐轴速度限制，部分关节出现力矩饱和。结果适用于上述合成场景和安装假设。强振动对测量和数值扰动较敏感，实际 D405、i16 与外部 PLC 的联合成功率仍待实机验证。
+
+### 复现与文件
+
+```bash
+.venv/bin/python -m pytest -q
+.venv/bin/python benchmarks/validate_spatial.py
+.venv/bin/python benchmarks/validate_spatial.py --holdout
+.venv/bin/python -m capture_sim run --workspace spatial --camera-profile d405_wrist --output outputs/i16-demo
+```
+
+当前回归测试通过 44 项，覆盖六轴 FK/IK、弧度关节限位、模型稳定性、默认动态抓取、持续扰动与激振保持、观测过期、残余压力误触发，以及不同摆长的观察姿态。构建后的 wheel 已检查包含 i16 参数与三维静态资源，并通过独立目录的命令行运行验证。
+
+`outputs/spatial-repair/before.json` 保存本次修复前的 9 组结果。`results.json` 保存扩展 39 组结果，`holdout.json` 保存追加 12 组结果，`source_hashes.json` 记录核心源码校验值。浏览器导出的 JSON 同样包含保持时长、脱附次数、数值穿透、峰值关节速度与力矩。

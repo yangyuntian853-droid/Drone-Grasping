@@ -32,4 +32,4 @@ if /usr/sbin/lsof -nP -t -iTCP:8766 -sTCP:LISTEN >/dev/null 2>&1; then
   exit 1
 fi
 print "启动三维腕部实验：http://127.0.0.1:8766/"
-exec .venv/bin/python -m capture_sim serve --camera-profile d405_wrist --controller compensated --port 8766 --open-browser
+exec .venv/bin/python -m capture_sim serve --workspace spatial --camera-profile d405_wrist --controller compensated --port 8766 --open-browser
