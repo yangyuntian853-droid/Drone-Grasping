@@ -10,24 +10,24 @@
 <header><div><div class="eyebrow">ROBOTICS / EXPERIMENT 01</div><h1>摆动捕获实验室</h1><small>视觉观测 → 运动预测 → 拦截窗口 → 接触条件验证</small></div><div class="badge">MuJoCo · 本机计算</div></header>
 <main>
 <aside class="panel controls"><h2>实验设置</h2><small>修改后点击「应用并重置」</small>
-<label for="method">预测方法</label><select id="method"><option value="adaptive">扰动自适应 EKF</option><option value="ekf">摆动模型 EKF · 延迟补偿</option><option value="cv">匀速 KF · 延迟补偿</option><option value="reactive">基线 · 保持最近观测位置</option></select>
+<label for="workspace">工作空间</label><select id="workspace"><option value="spatial">XYZ 空间识别与吸盘控制</option><option value="planar">X–Z 台架基线</option></select><small id="spatialModel"></small><label for="method">预测方法</label><select id="method"><option value="adaptive">扰动自适应 EKF</option><option value="ekf">摆动模型 EKF · 延迟补偿</option><option value="cv">匀速 KF · 延迟补偿</option><option value="reactive">基线 · 保持最近观测位置</option></select>
 <label for="observation">观测来源</label><select id="observation"><option value="image">图像检测 · AprilTag 字典 + PnP</option><option value="position">带噪坐标 · 仅验证估计与控制</option></select>
 <label for="camera_profile">相机布置</label><select id="camera_profile"><option value="fixed">固定相机 · 原版基线</option><option value="d405_wrist">D405 腕部近距 · 图像与合成深度</option></select>
 <label for="motion_profile">运动状态</label><select id="motion_profile"><option value="free">自由摆动</option><option value="driven">周期外力</option><option value="mixed">多频扰动</option><option value="impulse">短时冲击</option></select><label for="controller">控制策略</label><select id="controller"><option value="compensated">近距晃动补偿</option><option value="window">候选窗口目标 · 基线</option><option value="tracking">局部预测跟踪 · 试验版</option></select>
 <div id="sliders"></div>
 <label for="seed">随机种子（可复现实验）</label><input id="seed" type="number" min="0" max="4294967295" step="1" value="7">
 <div class="actions"><button id="reset" class="primary">应用并重置</button><button id="toggle">开始</button></div>
-<p id="error" role="alert"></p><p class="footnote">固定悬点、平面摆动、已知标定。目标硬件：AUBO i16 + 腕部 D405。此处仍为通用三关节台架，不代表 i16 六轴实机。</p>
+<p id="error" role="alert"></p><p class="footnote">空间模式采用 AUBO i16 官方关节参数、简化碰撞外形与球摆。吸盘阀、负压和吸附约束均在本机仿真。</p>
 </aside>
 <section class="content">
 <div class="metrics"><div class="metric"><small>仿真时间</small><div id="time">0.00 <span>s</span></div></div><div class="metric"><small>杯口与底面距离</small><div id="distance">— <span>mm</span></div></div><div class="metric"><small>相对速度</small><div id="speed">— <span>m/s</span></div></div><div class="metric"><small>200 ms 预测 RMSE</small><div id="rmse">— <span>mm</span></div></div></div>
-<div class="panel scene"><div class="scene-head"><strong>捕获工作区 · 同步三维视图</strong><span id="status">等待开始</span></div><div class="view-tools"><button id="view3d" aria-pressed="true">三维</button><button id="view2d" aria-pressed="false">二维 X–Z</button><button id="home3d">复位视角</button><small id="viewHint">拖动旋转 · 滚轮缩放 · 右键平移</small></div><div id="scene3d"></div><canvas id="scene" hidden></canvas><div class="legend"><span><i class="dot" style="background:#f3ba61"></i>实际配重</span><span><i class="dot" style="background:#50dec0"></i>预测轨迹</span><span><i class="dot" style="background:#d496eb"></i>延迟观测</span><span><i class="dot" style="background:#7aaed6"></i>机械臂</span></div></div>
+<div class="panel" id="spatialInfo" hidden><strong id="xyzPosition">XYZ 观测等待中</strong><p id="vibrationInfo"></p><span id="vacuumInfo">模拟吸盘关闭</span></div><div class="panel scene"><div class="scene-head"><strong>捕获工作区 · 同步三维视图</strong><span id="status">等待开始</span></div><div class="view-tools"><button id="view3d" aria-pressed="true">三维</button><button id="view2d" aria-pressed="false">二维 X–Z</button><button id="home3d">复位视角</button><small id="viewHint">拖动旋转 · 滚轮缩放 · 右键平移</small></div><div id="scene3d"></div><canvas id="scene" hidden></canvas><div class="legend"><span><i class="dot" style="background:#f3ba61"></i>实际配重</span><span><i class="dot" style="background:#50dec0"></i>预测轨迹</span><span><i class="dot" style="background:#d496eb"></i>延迟观测</span><span><i class="dot" style="background:#7aaed6"></i>机械臂</span></div></div>
 <div class="bottom"><div class="panel"><h2>跟踪误差 <small>／ mm</small></h2><canvas id="chart"></canvas><div class="row"><small id="quality">观测等待中</small><small id="capture">接触条件尚未成立</small></div><div class="downloads"><a class="download" href="/api/log.csv" download="trajectory.csv">导出轨迹 CSV</a><a class="download" href="/api/summary" download="summary.json">导出实验 JSON</a></div></div><div class="panel"><h2>合成相机画面</h2><img id="camera" alt="用于检测与 PnP 的实际合成图像"><small id="cameraNote">OpenCV AprilTag 字典检测</small></div></div>
-<p class="footnote">绿色窗口只表示预测与运动学初筛通过。接触判定使用独立仿真真值检查距离、速度、姿态及持续时间；已启用刚体碰撞；不模拟真空密封或承载回收。三维视图按物理引擎的实际几何与位姿同步显示。坐标轴红色为 X、绿色为 Y、蓝色为 Z。</p>
+<p class="footnote">绿色窗口只表示预测与运动学初筛通过。接触判定使用独立仿真真值检查距离、速度、姿态及持续时间；已启用刚体碰撞；空间模式用独立几何检查确认密封，随后启用有限承载的吸附约束并保持姿态。成功统计要求保持至少 1 秒至实验结束。三维视图按物理引擎的实际几何与位姿同步显示。坐标轴红色为 X、绿色为 Y、蓝色为 Z。</p>
 </section></main>
 <script>
 const $=id=>document.getElementById(id);
-const specs=[['length','摆长',.35,1.15,.05,.8,'m'],['amplitude_deg','初始摆幅',0,65,1,25,'°'],['noise_mm','观测噪声尺度',0,20,.5,3,'mm'],['latency_ms','观测延迟',0,500,10,100,'ms'],['dropout','随机丢帧率',0,.8,.05,.05,''],['occlusion_duration','第 4 秒连续遮挡',0,2,.1,.3,'s'],['duration','实验时长',4,30,1,12,'s']];
+const specs=[['length','摆长',.35,1.15,.05,.8,'m'],['amplitude_deg','初始摆幅',0,65,1,25,'°'],['noise_mm','观测噪声尺度',0,20,.5,3,'mm'],['pixel_noise_px','空间角点噪声',0,3,.1,.2,'px'],['latency_ms','观测延迟',0,500,10,100,'ms'],['dropout','随机丢帧率',0,.8,.05,.05,''],['occlusion_duration','第 4 秒连续遮挡',0,2,.1,.3,'s'],['joint_accel','关节参考加速度',.5,30,.5,20,'rad/s²'],['duration','实验时长',4,30,1,12,'s'],['vibration_hz','空间振动频率',2,8,.5,3,'Hz'],['vibration_force','空间激振力',0,5,.1,0,'N']];
 for(const [key,title,min,max,step,value,unit] of specs){const box=document.createElement('div');box.innerHTML=`<label for="${key}" class="row"><span>${title}</span><output id="${key}_value">${value} ${unit}</output></label><input id="${key}" type="range" min="${min}" max="${max}" step="${step}" value="${value}">`;$('sliders').append(box);$(key).oninput=()=>$(key+'_value').textContent=$(key).value+' '+unit;}
 let running=false,busy=false,state=null,history=[],frame=0;
 let sceneView=null;
@@ -38,17 +38,38 @@ function line(points,color,width=2,dash=[]){if(!points.length)return;c.beginPath
 function dot(p,color,r){const[x,y]=xy(p);c.beginPath();c.arc(x,y,r,0,Math.PI*2);c.fillStyle=color;c.fill();}
 c.font='10px monospace';c.fillStyle='#647d90';for(let z=0;z<1.9;z+=.25){line([[-1.3,z],[1.3,z]],'#1d2b37',1);c.fillText(z.toFixed(2)+' m',8,xy([0,z])[1]-4);}for(let x=-1.25;x<1.3;x+=.25)line([[x,0],[x,1.85]],'#1d2b37',1);
 line(state.trace,'#6a593e',2);line(state.prediction,'#50dec0',2,[5,5]);line([[0,1.7],state.target],'#b7c3ca',2);dot([0,1.7],'#d9e6ee',5);
-line([[-.65,.25],state.elbow,state.wrist],'#7aaed6',14);line([state.wrist,state.tool],'#9bc6ce',4);for(const p of [[-.65,.25],state.elbow]){dot(p,'#1c3447',12);dot(p,'#9ac6e4',5);}dot(state.tool,'#50dec0',8);
+if(state.config.workspace==='spatial'){
+    for(const geom of state.scene_geometry.filter(item=>item.name.startsWith('arm_link_'))){
+        const [x,,z]=geom.position;
+        const half=geom.size[1], rotation=geom.rotation;
+        line([[x-half*rotation[2],z-half*rotation[8]],[x+half*rotation[2],z+half*rotation[8]]],'#7aaed6',2*geom.size[0]*scale);
+    }
+}else{
+    line([[-.65,.25],state.elbow,state.wrist],'#7aaed6',14);
+    for(const p of [[-.65,.25],state.elbow]){dot(p,'#1c3447',12);dot(p,'#9ac6e4',5);}
+}
+line([state.wrist,state.tool],'#9bc6ce',4);dot(state.tool,'#50dec0',8);
 const[tx,ty]=xy(state.target);c.save();c.translate(tx,ty);c.rotate(-state.theta);c.fillStyle='#f3ba61';c.fillRect(-.065*scale,-.065*scale,.13*scale,.13*scale);c.restore();
 const[cx,cy]=xy(state.tool);c.save();c.translate(cx,cy);c.rotate(-state.tool_theta);c.fillStyle='#50dec0';c.fillRect(-.03*scale,0,.06*scale,.016*scale);c.restore();if(state.pad)dot(state.pad,'#fff1bd',3);
 if(state.measurement){dot(state.measurement,'#d496eb',4);}if(state.plan){const[x,y]=xy(state.plan.p);c.strokeStyle='#50dec0';c.lineWidth=1.5;c.beginPath();c.arc(x,y,Math.max(11,state.plan.sigma*2*scale),0,7);c.stroke();c.fillStyle='#50dec0';c.fillText('候选接触点',x+14,y-10);}
 const[ch,cw,hh]=canvas('chart');const max=Math.max(100,...history.map(v=>v[1]));ch.font='10px monospace';ch.fillStyle='#91a6b7';for(let i=0;i<3;i++){const y=15+i*(hh-35)/2;ch.strokeStyle='#273746';ch.beginPath();ch.moveTo(40,y);ch.lineTo(cw,y);ch.stroke();ch.fillText(Math.round(max*(1-i/2)),0,y+3);}ch.beginPath();history.forEach(([t,e],i)=>{const x=40+t/state.config.duration*(cw-45),y=15+(1-e/max)*(hh-35);i?ch.lineTo(x,y):ch.moveTo(x,y)});ch.strokeStyle='#f3ba61';ch.lineWidth=2;ch.stroke();
 }
-function update(s){state=s;sceneView?.update(s);$('time').innerHTML=s.t.toFixed(2)+' <span>s</span>';$('distance').innerHTML=s.tracking_mm.toFixed(1)+' <span>mm</span>';$('speed').innerHTML=s.relative_speed.toFixed(2)+' <span>m/s</span>';$('rmse').innerHTML=(s.summary.forecast_rmse_mm?.toFixed(1)??'—')+' <span>mm</span>';$('status').textContent=s.done?'实验结束':s.reason;$('quality').textContent=`观测年龄 ${s.age_ms?.toFixed(0)??'—'} ms · 检测 ${(100*s.summary.detection_rate).toFixed(0)}%`;$('capture').textContent=s.capture_time===null?'接触条件尚未成立':`${s.capture_time.toFixed(2)} s 首次满足接触条件`;$('capture').className=s.capture_time===null?'':'success';$('cameraNote').textContent=s.config.observation==='image'?(s.config.camera_profile==='d405_wrist'?'腕部合成 RGB-D · '+s.camera_visibility:'固定相机合成图像'):'坐标模式：未运行图像检测';if(!history.length||history.at(-1)[0]!==s.t)history.push([s.t,s.tracking_mm]);if(frame++%5===0)$('camera').src='/api/camera?t='+Date.now();draw();}
+function update(s){
+const spatial=s.config.workspace==='spatial';$('spatialInfo').hidden=!spatial;
+$('spatialModel').textContent=spatial?'i16 六转动关节 · XYZ 预测与分阶段接近':'平面算法比较';
+$('pixel_noise_px').disabled=!spatial;$('method').disabled=spatial;$('controller').disabled=spatial;$('observation').disabled=spatial;
+if(spatial){$('xyzPosition').textContent='视觉世界 XYZ / m：'+(s.estimate?.p_m?.map(v=>v.toFixed(3)).join('，')??'等待观测');$('vibrationInfo').textContent='可辨振动频率 '+s.vibration_hz.toFixed(1)+' Hz · 三轴振幅 '+s.vibration_amplitude_mm.map(v=>v.toFixed(1)).join(' / ')+' mm';$('vacuumInfo').textContent=(s.vacuum_on?'模拟吸盘已启动':'模拟吸盘关闭')+' · 模拟负压 '+s.pressure_kpa.toFixed(1)+' kPa · 持续保持 '+s.hold_duration_s.toFixed(2)+' s';}
+state=s;sceneView?.update(s);$('time').innerHTML=s.t.toFixed(2)+' <span>s</span>';$('distance').innerHTML=s.tracking_mm.toFixed(1)+' <span>mm</span>';$('speed').innerHTML=s.relative_speed.toFixed(2)+' <span>m/s</span>';$('rmse').innerHTML=(s.summary.forecast_rmse_mm?.toFixed(1)??'—')+' <span>mm</span>';$('status').textContent=s.done?'实验结束':s.reason;$('quality').textContent=`观测年龄 ${s.age_ms?.toFixed(0)??'—'} ms · 检测 ${(100*s.summary.detection_rate).toFixed(0)}%`;$('capture').textContent=s.capture_time===null?'接触条件尚未成立':`${s.capture_time.toFixed(2)} s 首次满足接触条件`;if(spatial){
+    $('capture').textContent=s.summary.hold_success
+        ? `吸附保持成功 · ${s.hold_duration_s.toFixed(2)} s`
+        : s.attached ? '已密封，正在验证保持' : s.capture_time===null ? '等待密封确认' : '发生脱附，重新接近';
+}
+$('capture').className=(spatial?s.summary.hold_success:s.capture_time!==null)?'success':'';$('cameraNote').textContent=s.config.observation==='image'?(s.config.camera_profile==='d405_wrist'?'腕部合成 RGB-D · '+s.camera_visibility:'固定相机合成图像'):'坐标模式：未运行图像检测';if(!history.length||history.at(-1)[0]!==s.t)history.push([s.t,s.tracking_mm]);if(frame++%5===0)$('camera').src='/api/camera?t='+Date.now();draw();}
 $('toggle').onclick=()=>{if(state?.done)return;running=!running;$('toggle').textContent=running?'暂停':'继续';};
-$('reset').onclick=async()=>{if(busy)return;running=false;busy=true;$('reset').disabled=true;try{const config={method:$('method').value,observation:$('observation').value,camera_profile:$('camera_profile').value,controller:$('controller').value,motion_profile:$('motion_profile').value,seed:Number($('seed').value)};for(const[s]of specs)config[s]=Number($(s).value);const data=await request('/api/reset',config);history=[];update(data);$('error').textContent='';$('toggle').textContent='开始';}catch(e){$('error').textContent=e.message;}finally{busy=false;$('reset').disabled=false;}};
+$('workspace').onchange=()=>{if($('workspace').value==='spatial')$('observation').value='image';};
+$('reset').onclick=async()=>{if(busy)return;running=false;busy=true;$('reset').disabled=true;try{const config={workspace:$('workspace').value,vibration_hz:Number($('vibration_hz').value),vibration_force:Number($('vibration_force').value),method:$('method').value,observation:$('observation').value,camera_profile:$('camera_profile').value,controller:$('controller').value,motion_profile:$('motion_profile').value,seed:Number($('seed').value)};for(const[s]of specs)config[s]=Number($(s).value);const data=await request('/api/reset',config);history=[];update(data);$('error').textContent='';$('toggle').textContent='开始';}catch(e){$('error').textContent=e.message;}finally{busy=false;$('reset').disabled=false;}};
 async function tick(){if(running&&!busy){busy=true;try{const s=await request('/api/step',{});update(s);if(s.done){running=false;$('toggle').textContent='已结束';}}catch(e){running=false;$('error').textContent=e.message;}finally{busy=false;}}setTimeout(tick,25);}
-request('/api/state').then(s=>{for(const key of ['method','observation','camera_profile','controller','motion_profile','seed'])$(key).value=s.config[key];for(const[key,,,,,,unit] of specs){$(key).value=s.config[key];$(key+'_value').textContent=s.config[key]+' '+unit;}update(s);}).catch(e=>$('error').textContent=e.message);window.addEventListener('resize',draw);tick();
+request('/api/state').then(s=>{for(const key of ['workspace','method','observation','camera_profile','controller','motion_profile','seed'])$(key).value=s.config[key];for(const[key,,,,,,unit] of specs){$(key).value=s.config[key];$(key+'_value').textContent=s.config[key]+' '+unit;}update(s);}).catch(e=>$('error').textContent=e.message);window.addEventListener('resize',draw);tick();
 function selectView(use3d){$('scene3d').hidden=!use3d;$('scene').hidden=use3d;$('view3d').setAttribute('aria-pressed',String(use3d));$('view2d').setAttribute('aria-pressed',String(!use3d));$('home3d').hidden=!use3d;$('viewHint').textContent=use3d?'拖动旋转 · 滚轮缩放 · 右键平移':'X–Z 平面投影';draw();}
 $('view3d').onclick=()=>selectView(true);
 $('view2d').onclick=()=>selectView(false);

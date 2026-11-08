@@ -73,7 +73,7 @@ export function createSceneView(container) {
     function updateLine(line, points) {
         line.geometry.dispose();
         line.geometry = new THREE.BufferGeometry().setFromPoints(
-            points.map(([x, z]) => new THREE.Vector3(x, 0, z)));
+            points.map(p => p.length === 3 ? new THREE.Vector3(...p) : new THREE.Vector3(p[0], 0, p[1])));
     }
 
     function update(state) {
@@ -108,12 +108,14 @@ export function createSceneView(container) {
                          r[6], r[7], r[8], 0, 0, 0, 0, 1);
             mesh.quaternion.setFromRotationMatrix(rotation);
         });
-        updateLine(prediction, state.prediction);
-        updateLine(trace, state.trace);
+        updateLine(prediction, state.prediction_xyz || state.prediction);
+        updateLine(trace, state.trace_xyz || state.trace);
         measurement.visible = Boolean(state.measurement);
-        if (state.measurement) measurement.position.set(state.measurement[0], 0, state.measurement[1]);
+        if (state.measurement_xyz) measurement.position.fromArray(state.measurement_xyz);
+        else if (state.measurement) measurement.position.set(state.measurement[0], 0, state.measurement[1]);
         contact.visible = Boolean(state.plan);
-        if (state.plan) contact.position.set(state.plan.p[0], 0, state.plan.p[1]);
+        if (state.plan_xyz) contact.position.fromArray(state.plan_xyz.p);
+        else if (state.plan) contact.position.set(state.plan.p[0], 0, state.plan.p[1]);
     }
 
     let width = 0;
