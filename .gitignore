@@ -1,22 +1,13 @@
-﻿# ROS 2 编译产物
-build/
-install/
-log/
-
-# Python
-__pycache__/
-*.pyc
-*.pyo
-
-# C++ / Gazebo 插件二进制（由 CMake 编译，不入库）
-*.so
-*.o
-*.a
-
-# 编辑器
-.vscode/
-.idea/
-*.swp
-
-# 本地环境
 .venv/
+__pycache__/
+.pytest_cache/
+*.egg-info/
+.DS_Store
+*.py[cod]
+build/
+dist/
+.env
+.env.*
+!.env.example
+outputs/*
+!outputs/.gitkeep
