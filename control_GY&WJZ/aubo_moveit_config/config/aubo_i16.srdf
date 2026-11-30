@@ -1,0 +1,34 @@
+<?xml version="1.0"?>
+<robot name="aubo_i16">
+  <group name="aubo_arm">
+    <chain base_link="base_link" tip_link="wrist3_Link" />
+  </group>
+
+  <group_state name="home" group="aubo_arm">
+    <joint name="shoulder_joint" value="0" />
+    <joint name="upperArm_joint" value="0" />
+    <joint name="foreArm_joint" value="0" />
+    <joint name="wrist1_joint" value="0" />
+    <joint name="wrist2_joint" value="0" />
+    <joint name="wrist3_joint" value="0" />
+  </group_state>
+
+  <group_state name="ready" group="aubo_arm">
+    <joint name="shoulder_joint" value="0.0" />
+    <joint name="upperArm_joint" value="-0.5" />
+    <joint name="foreArm_joint" value="0.9" />
+    <joint name="wrist1_joint" value="-0.4" />
+    <joint name="wrist2_joint" value="0.0" />
+    <joint name="wrist3_joint" value="0.0" />
+  </group_state>
+
+  <disable_collisions link1="base_link" link2="shoulder_Link" reason="Adjacent" />
+  <disable_collisions link1="base_link" link2="upperArm_Link" reason="Never" />
+  <disable_collisions link1="foreArm_Link" link2="upperArm_Link" reason="Adjacent" />
+  <disable_collisions link1="foreArm_Link" link2="wrist1_Link" reason="Adjacent" />
+  <disable_collisions link1="shoulder_Link" link2="upperArm_Link" reason="Adjacent" />
+  <disable_collisions link1="shoulder_Link" link2="wrist1_Link" reason="Never" />
+  <disable_collisions link1="wrist1_Link" link2="wrist2_Link" reason="Adjacent" />
+  <disable_collisions link1="wrist1_Link" link2="wrist3_Link" reason="Never" />
+  <disable_collisions link1="wrist2_Link" link2="wrist3_Link" reason="Adjacent" />
+</robot>
