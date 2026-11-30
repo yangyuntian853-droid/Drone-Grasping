@@ -1,0 +1,37 @@
+# 注意：AUBO 官方规格只公布运动范围与最大速度，未公布关节加速度。
+# 这里的 10.0 rad/s² 是按「0.3 s 达到最大速度」的工程估计，实机需实测。
+# 关节速度/加速度上限（对齐 AUBO i16 官方规格）
+# joint1/2 178 deg/s = 3.107 rad/s
+# joint3   267 deg/s = 4.660 rad/s
+# joint4/5/6 237 deg/s = 4.136 rad/s
+joint_limits:
+  shoulder_joint:
+    has_velocity_limits: true
+    max_velocity: 3.107
+    has_acceleration_limits: true
+    max_acceleration: 10.0
+  upperArm_joint:
+    has_velocity_limits: true
+    max_velocity: 3.107
+    has_acceleration_limits: true
+    max_acceleration: 10.0
+  foreArm_joint:
+    has_velocity_limits: true
+    max_velocity: 4.660
+    has_acceleration_limits: true
+    max_acceleration: 10.0
+  wrist1_joint:
+    has_velocity_limits: true
+    max_velocity: 3.107
+    has_acceleration_limits: true
+    max_acceleration: 10.0
+  wrist2_joint:
+    has_velocity_limits: true
+    max_velocity: 3.107
+    has_acceleration_limits: true
+    max_acceleration: 10.0
+  wrist3_joint:
+    has_velocity_limits: true
+    max_velocity: 3.107
+    has_acceleration_limits: true
+    max_acceleration: 10.0
