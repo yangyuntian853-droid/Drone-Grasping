@@ -1,0 +1,29 @@
+{
+  "sample_interval_ms": 10,
+  "rows": 901,
+  "duration_sec": 9.0,
+  "position_max": {
+    "RX": 0.0,
+    "RY": 0.0,
+    "RZ": 0.0,
+    "TX": 0.0,
+    "TY": 0.0,
+    "TZ": 1.0
+  },
+  "velocity_max": {
+    "RX": 0.0,
+    "RY": 0.0,
+    "RZ": 0.0,
+    "TX": 0.0,
+    "TY": 0.0,
+    "TZ": 0.468742187558574
+  },
+  "acceleration_max": {
+    "RX": 0.0,
+    "RY": 0.0,
+    "RZ": 0.0,
+    "TX": 0.0,
+    "TY": 0.0,
+    "TZ": 0.36082822265748327
+  }
+}

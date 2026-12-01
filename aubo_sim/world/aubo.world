@@ -1,0 +1,73 @@
+﻿<?xml version="1.0" ?>
+<sdf version="1.9">
+  <world name="aubo">
+
+    <physics name="1ms" type="ignored">
+      <max_step_size>0.001</max_step_size>
+      <real_time_factor>1.0</real_time_factor>
+    </physics>
+
+    <plugin filename="gz-sim-physics-system" name="gz::sim::systems::Physics"/>
+    <plugin filename="gz-sim-user-commands-system" name="gz::sim::systems::UserCommands"/>
+    <plugin filename="gz-sim-scene-broadcaster-system" name="gz::sim::systems::SceneBroadcaster"/>
+    <plugin filename="gz-sim-sensors-system" name="gz::sim::systems::Sensors">
+      <render_engine>ogre2</render_engine>
+    </plugin>
+    <plugin filename="gz-sim-contact-system" name="gz::sim::systems::Contact"/>
+
+    <plugin filename="gz-sim-imu-system" name="gz::sim::systems::Imu"/>
+    <gui fullscreen="false">
+      <camera name="user_camera">
+        <pose>2.2 -2.2 1.6 0.0 -0.252 2.356</pose>
+        <view_controller>orbit</view_controller>
+      </camera>
+    </gui>
+
+    <light type="directional" name="sun">
+      <cast_shadows>true</cast_shadows>
+      <pose>0 0 10 0 0 0</pose>
+      <diffuse>0.8 0.8 0.8 1</diffuse>
+      <specular>0.2 0.2 0.2 1</specular>
+      <direction>-0.5 0.1 -0.9</direction>
+    </light>
+
+    <model name="ground_plane">
+      <static>true</static>
+      <link name="link">
+        <collision name="collision">
+          <geometry>
+            <plane>
+              <normal>0 0 1</normal>
+              <size>100 100</size>
+            </plane>
+          </geometry>
+        </collision>
+        <visual name="visual">
+          <geometry>
+            <plane>
+              <normal>0 0 1</normal>
+              <size>100 100</size>
+            </plane>
+          </geometry>
+          <material>
+            <ambient>0.8 0.8 0.8 1</ambient>
+            <diffuse>0.8 0.8 0.8 1</diffuse>
+          </material>
+        </visual>
+      </link>
+    </model>
+    <!-- Sculpted visual sea: static geometry, no collision or buoyancy. -->
+    <model name="sea"><static>true</static><pose>0 0 0.32 0 0 0</pose>
+      <link name="surface"><visual name="waves"><cast_shadows>false</cast_shadows>
+        <geometry><mesh><uri>model://aubo_sim/meshes/ocean/ocean.dae</uri></mesh></geometry>
+        <material><ambient>0.06 0.22 0.30 1</ambient><diffuse>0.06 0.28 0.38 1</diffuse>
+          <specular>0.8 0.9 1 1</specular><shininess>100</shininess>
+          <pbr><metal><metalness>0.5</metalness><roughness>0.18</roughness></metal></pbr></material>
+      </visual></link>
+    </model>
+    <scene><ambient>0.5 0.55 0.65 1</ambient><background>0.58 0.73 0.86 1</background>
+      <shadows>true</shadows><sky><clouds><speed>2</speed><direction>0.7</direction><humidity>0.35</humidity></clouds></sky>
+      <fog><type>linear</type><color>0.58 0.73 0.82 1</color><start>18</start><end>55</end></fog>
+    </scene>
+  </world>
+</sdf>

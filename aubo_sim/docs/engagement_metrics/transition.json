@@ -1,0 +1,26 @@
+{
+  "constant_wave20": {
+    "compensation_start_sec": 6.79,
+    "transition_duration_sec": 5.0,
+    "wave_intensity_scales": [
+      1.0000013891947754,
+      1.0000024481571481,
+      1.0000058827124936
+    ],
+    "peak_error_5_to_6_sec_mm": 6.207089388701236,
+    "steady_position_rmse_mm": 3.4278351445090847,
+    "command_step_at_engagement_rad": 6.361607449378859e-05
+  },
+  "constant_irregular": {
+    "compensation_start_sec": 7.050000000000001,
+    "transition_duration_sec": 5.0,
+    "wave_intensity_scales": [
+      1.0000323554480857,
+      0.9999986521804356,
+      1.0000137802915492
+    ],
+    "peak_error_5_to_6_sec_mm": 1.268611284090782,
+    "steady_position_rmse_mm": 1.352659799356963,
+    "command_step_at_engagement_rad": 6.310083748872763e-05
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "samples": 1652,
+  "state_messages": 6293,
+  "position_rmse_mm": 4.329462975094202,
+  "position_peak_mm": 8.108991076634572,
+  "state_age_median_ms": 30.000000000001137
+}

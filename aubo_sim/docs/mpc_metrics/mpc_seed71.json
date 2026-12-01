@@ -1,0 +1,29 @@
+{
+  "samples": 2400,
+  "rmse_mm": 1.63605370748706,
+  "peak_mm": 3.5041998497304676,
+  "median_state_age_ms": 30.000000000001137,
+  "arm_servo_lag_ms": [
+    105,
+    105,
+    105,
+    100,
+    105,
+    105
+  ],
+  "platform_lag_ms": [
+    110,
+    110,
+    110
+  ],
+  "actual_peaks": [
+    0.10167421971725486,
+    0.08056855523188859,
+    0.09486114593945445
+  ],
+  "realtime_factor": 0.9932121868722145,
+  "attitude_rmse_deg": 0.04368378776722623,
+  "limited_fraction": 0.0,
+  "mpc_solve_p95_ms": 1.4618264000318955,
+  "mpc_fallback_fraction": 0.0
+}
