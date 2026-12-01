@@ -113,6 +113,18 @@ def test_default_swing_captures_and_holds_with_delayed_noisy_images():
     assert sim.summary()['forecast_rmse_mm'] < 10
 
 
+def test_large_swing_avoids_a_fast_impact_before_suction():
+    sim = Simulation(Config(workspace='spatial', camera_profile='d405_wrist',
+                            amplitude_deg=35, seed=19))
+    while not sim.done:
+        sim.step()
+    summary = sim.summary()
+    assert summary['hold_success']
+    assert summary['peak_preseal_contact_speed_mps'] < .15
+    assert summary['preseal_contact_impulse_ns'] < .15
+    assert not summary['preseal_non_cup_contact']
+
+
 def test_expired_vision_prevents_new_suction_command():
     sim = Simulation(Config(workspace='spatial', camera_profile='d405_wrist', duration=6))
     while sim.time < .8:
@@ -139,12 +151,18 @@ def test_model_specific_acceleration_defaults_preserve_explicit_settings():
     assert Config(workspace='spatial', joint_accel=12).joint_accel == 12
 
 
-@pytest.mark.parametrize('settings', [dict(motion_profile='mixed'), dict(vibration_force=1)])
+@pytest.mark.parametrize('settings', [
+    dict(motion_profile='mixed', duration=18),
+    dict(vibration_force=1),
+])
 def test_disturbed_motion_reaches_sustained_suction_hold(settings):
     sim = Simulation(Config(workspace='spatial', camera_profile='d405_wrist', **settings))
     while not sim.done:
         sim.step()
-    assert sim.summary()['hold_success']
+    summary = sim.summary()
+    assert summary['hold_success']
+    assert not summary['preseal_non_cup_contact']
+    assert summary['peak_preseal_contact_speed_mps'] < .15
     assert sim.max_penetration < .002
 
 
