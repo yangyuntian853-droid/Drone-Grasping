@@ -7,6 +7,12 @@ from .vision import TagCamera
 from .world import World
 from .aubo import JOINTS, KP, KV, SPEED_LIMITS, robot_xml, actuators_xml, inverse_kinematics
 
+CONTROL_PERIOD = .02
+STANDOFF_GAP = .08
+SEAL_GAP = .0015
+FINAL_CLOSING_SPEED = .035
+RETREAT_SPEED = .14
+
 
 class SpatialEstimator:
     def __init__(self, config):
@@ -137,7 +143,10 @@ class SpatialEstimator:
         dt = max(0., timestamp-self.t)
         if not self.frequency and abs(np.linalg.norm(self.filter_state[:3]-[0,0,1.7])-self.c.length) < .025:
             x,P=self.propagate_filter(self.filter_state,self.filter_cov,dt)
-            normal=self.rotation[:,2]
+            # Propagate the measured orientation by the swing's predicted change.
+            # Snapping to the model's absolute normal makes the cup jump when
+            # switching between the swing fit and the local trend.
+            normal=np.array([0.,0.,1.7])-self.filter_state[:3]; normal/=np.linalg.norm(normal)
             next_normal=np.array([0.,0.,1.7])-x[:3]; next_normal/=np.linalg.norm(next_normal)
             axis=np.cross(normal,next_normal)
             angle=np.arctan2(np.linalg.norm(axis),normal@next_normal)
@@ -218,7 +227,17 @@ class SpatialWorld:
         self.step_max_penetration = 0.
         self.peak_joint_speed = np.zeros(6)
         self.peak_actuator_torque = np.zeros(6)
+        self.payload_geom = self.model.geom('payload').id
+        self.cup_geom = self.model.geom('cup').id
+        self.robot_geoms = {self.model.geom(name).id for name in (
+            'robot_base_geom', 'stem', 'cup', 'wrist_camera',
+            *(f'arm_link_{i}' for i in range(6)))}
+        self.preseal_contact_impulse = 0.
+        self.peak_preseal_contact_speed = 0.
+        self.preseal_non_cup_contact = False
+        self.touching_payload = set()
         mujoco.mj_forward(self.model, self.data)
+        self.home_position = self.site('wrist_origin')[0]
 
     def attach(self):
         """Initialize the physical seal at the measured contact configuration."""
@@ -253,11 +272,30 @@ class SpatialWorld:
         T[:3, 3] = self.site('wrist_origin')[0]+R@np.array([0, self.c.camera_lateral_offset, self.c.camera_up_offset])
         return T
 
-    def step(self, desired, velocity):
+    def step(self, desired, velocity, contact_guard=None):
         if desired is None:
             desired = self.command.copy(); velocity = np.zeros(6)
         speed_limit = np.minimum(self.c.joint_speed, SPEED_LIMITS)
         dv = np.clip(10*(desired-self.command)+velocity, -speed_limit, speed_limit)
+        if contact_guard is not None:
+            normal, normal_speed_limit, target_velocity = contact_guard
+            jacobian = np.zeros((3, self.model.nv))
+            mujoco.mj_jacSite(self.model, self.data, jacobian, None, self.model.site('tool').id)
+            tool_jacobian = jacobian[:, self.arm_v]
+            if target_velocity is not None:
+                relative_velocity = tool_jacobian@dv-target_velocity
+                tangent = relative_velocity-normal*(relative_velocity@normal)
+                tangent_speed = np.linalg.norm(tangent)
+                if tangent_speed > .16:
+                    correction = tangent*(1-.16/tangent_speed)
+                    dv -= tool_jacobian.T@np.linalg.solve(
+                        tool_jacobian@tool_jacobian.T+np.eye(3)*.001, correction)
+            normal_jacobian = normal@tool_jacobian
+            norm_squared = normal_jacobian@normal_jacobian
+            if norm_squared > 1e-6:
+                excess = max(0., float(normal_jacobian@dv)-normal_speed_limit)
+                dv -= excess/norm_squared*normal_jacobian
+                dv *= min(1., 1/max(np.max(np.abs(dv)/speed_limit), 1e-9))
         self.command_velocity += np.clip(dv-self.command_velocity, -self.c.joint_accel*self.c.dt, self.c.joint_accel*self.c.dt)
         self.command += self.command_velocity*self.c.dt
         self.command = np.clip(self.command,-6.1,6.1)
@@ -278,11 +316,41 @@ class SpatialWorld:
             for axis, joint in enumerate(['vx','vy','vz']):
                 index = self.model.joint(joint).dofadr[0]
                 self.data.qfrc_applied[index] = self.c.vibration_force*np.sin(2*np.pi*self.c.vibration_hz*t+axis)
+            if not self.data.eq_active[0]:
+                self.measure_preseal_contact()
             mujoco.mj_step(self.model, self.data)
             mujoco.mj_forward(self.model, self.data)
             self.peak_joint_speed = np.maximum(self.peak_joint_speed, np.abs(self.data.qvel[self.arm_v]))
             self.peak_actuator_torque = np.maximum(self.peak_actuator_torque, np.abs(self.data.actuator_force))
             self.step_max_penetration = max(self.step_max_penetration, max([0.] + [-float(c.dist) for c in self.data.contact]))
+
+    def measure_preseal_contact(self):
+        """Measure actual robot-to-payload contacts before vacuum attachment."""
+        touching = set()
+        for i, contact in enumerate(self.data.contact):
+            if contact.dist > 0 or self.payload_geom not in contact.geom:
+                continue
+            robot_geom = int(contact.geom[1] if contact.geom[0] == self.payload_geom else contact.geom[0])
+            if robot_geom not in self.robot_geoms:
+                continue
+            touching.add(robot_geom)
+            self.preseal_non_cup_contact |= robot_geom != self.cup_geom
+            force = np.zeros(6)
+            mujoco.mj_contactForce(self.model, self.data, i, force)
+            self.preseal_contact_impulse += max(0., force[0])*self.model.opt.timestep
+            if robot_geom not in self.touching_payload:
+                jacobian = np.zeros((3, self.model.nv))
+                mujoco.mj_jac(self.model, self.data, jacobian, None, contact.pos,
+                              self.model.geom_bodyid[robot_geom])
+                robot_velocity = jacobian@self.data.qvel
+                mujoco.mj_jac(self.model, self.data, jacobian, None, contact.pos,
+                              self.model.geom_bodyid[self.payload_geom])
+                payload_velocity = jacobian@self.data.qvel
+                closing = float((robot_velocity-payload_velocity)@contact.frame[:3])
+                if contact.geom[0] == self.payload_geom:
+                    closing = -closing
+                self.peak_preseal_contact_speed = max(self.peak_preseal_contact_speed, closing)
+        self.touching_payload = touching
 
 
 def pose_command(state, gap):
@@ -292,10 +360,14 @@ def pose_command(state, gap):
     x_axis /= np.linalg.norm(x_axis)
     R = np.column_stack([x_axis,np.cross(normal,x_axis),normal])
     wrist = state['p']-R[:, 2]*(.065+.06+gap)
+    return flange_command(wrist, R)
+
+
+def flange_command(position, R):
     pitch = np.arcsin(np.clip(-R[2, 0], -1, 1))
     roll = np.arctan2(R[2, 1], R[2, 2])
     yaw = np.arctan2(R[1, 0], R[0, 0])
-    return np.r_[wrist, yaw, pitch, roll]
+    return np.r_[position, yaw, pitch, roll]
 
 
 class SpatialSimulation:
@@ -317,7 +389,12 @@ class SpatialSimulation:
         self.ready_time = self.sealing = 0.
         self.capture_time = None
         self.max_penetration = 0.
-        self.approach_gap = .08
+        self.approach_gap = STANDOFF_GAP
+        self.synchronized_time = 0.
+        self.contact_guard = None
+        self.last_contact_normal = None
+        self.retreat_position = None
+        self.returning_to_observe = False
         self.attached = False
         self.hold_command = None
         self.hold_duration = 0.
@@ -355,6 +432,7 @@ class SpatialSimulation:
 
     def control(self):
         self.plan = None; self.velocity = np.zeros(6); self.desired = None
+        self.contact_guard = None
         if self.done:
             self.vacuum_on = False
             return
@@ -364,17 +442,13 @@ class SpatialSimulation:
             self.phase = 'HOLD'
             self.reason = '负压已确认，六轴减速保持吸附姿态'
             return
-        state = self.estimator.predict(self.time+.025)
         fresh = self.estimator.t is not None and self.time-self.estimator.t <= self.c.max_age
         if not fresh or len(self.estimator.samples) < 6:
-            self.vacuum_on = False; self.ready_time = 0.
-            self.desired = self.world.home.copy()
-            self.approach_gap = .08
-            self.phase = 'WAITING'; self.reason = '返回观察姿态重新捕获目标，吸盘关闭'
+            self.retreat('视觉失效，沿最后可信法向退离')
             return
+        state = self.estimator.predict(self.time+.025)
         if 2*state['sigma'] > self.c.position_tolerance:
-            self.vacuum_on = False; self.ready_time = 0.
-            self.phase = 'UNCERTAIN'; self.reason = '空间预测误差超限，等待稳定观测'
+            self.retreat('空间预测误差超限，退离并等待稳定观测')
             return
         forecast = self.estimator.predict(self.time+self.c.horizon)
         self.forecasts.append((self.time, self.time+self.c.horizon, forecast['p'].copy()))
@@ -382,47 +456,106 @@ class SpatialSimulation:
         tool_R = self.world.data.xmat[self.world.model.body('wrist').id].reshape(3, 3)
         normal = state['rotation'][:, 2]
         contact = state['p']-.065*normal
-        displacement = contact-tool
-        tangent_error = np.linalg.norm(displacement-normal*(displacement@normal))
+        current = self.estimator.predict(self.time)
+        current_normal = current['rotation'][:, 2]
+        current_contact = current['p']-.065*current_normal
+        displacement = current_contact-tool
+        gap = float(displacement@current_normal)
+        tangent_error = np.linalg.norm(displacement-gap*current_normal)
         later = self.estimator.predict(self.time+.025+.01)
         contact_velocity = (later['p']-.065*later['rotation'][:,2]-contact)/.01
         speed_error = np.linalg.norm(tool_velocity-contact_velocity)
-        alignment = float(tool_R[:, 2]@normal)
-        synchronized = tangent_error < .015 and speed_error < .18 and alignment > np.cos(np.deg2rad(8))
-        if synchronized:
-            self.approach_gap = max(.001,self.approach_gap-.0016)
-        elif tangent_error > .035 or speed_error > .35:
-            self.approach_gap = min(.08,self.approach_gap+.004)
+        normal_speed = float(contact_velocity@current_normal)
+        closing = float(tool_velocity@current_normal)-normal_speed
+        alignment = float(tool_R[:, 2]@current_normal)
+        self.last_contact_normal = current_normal
+        self.retreat_position = None
+        self.returning_to_observe = False
+        synchronized = (tangent_error < .018 and speed_error < .18
+                        and alignment > np.cos(np.deg2rad(8)) and 2*state['sigma'] < .015)
+        self.synchronized_time = self.synchronized_time+CONTROL_PERIOD if synchronized else 0.
+        approach_allowed = self.synchronized_time >= .06
+        if approach_allowed:
+            rate = .08 if gap > .02 else FINAL_CLOSING_SPEED
+            self.approach_gap = max(SEAL_GAP, self.approach_gap-rate*CONTROL_PERIOD)
+        elif not synchronized:
+            if tangent_error > .028 or speed_error > .24 or alignment < np.cos(np.deg2rad(10)):
+                self.approach_gap = min(STANDOFF_GAP, max(.028, self.approach_gap+RETREAT_SPEED*CONTROL_PERIOD))
+        # Near the surface, cap relative normal speed independently of joint limits.
+        # Subtract position uncertainty and cup-edge displacement when computing
+        # the available braking distance.
+        edge_clearance = .03*np.sqrt(max(0., 1-alignment**2))
+        clearance = gap-edge_clearance-2*current['sigma']
+        braking_clearance = clearance-.04*max(0., closing-FINAL_CLOSING_SPEED)
+        closing_limit = min(.16, np.sqrt(FINAL_CLOSING_SPEED**2+.8*max(0., braking_clearance-.005)))
+        if not synchronized and braking_clearance < .035:
+            closing_limit = -min(.06, max(0., .035-braking_clearance)*3)
+        if braking_clearance < .065:
+            if not synchronized:
+                closing_limit -= min(.14, .6*max(0., closing-closing_limit))
+            tangent_target = contact_velocity if braking_clearance < .035 and tangent_error < .08 else None
+            self.contact_guard = (current_normal, normal_speed+closing_limit, tangent_target)
         command = pose_command(state, self.approach_gap)
         if (np.any(command[:3] < [-1, -1, .2]) or np.any(command[:3] > [1, 1, 1.5])
                 or abs(command[4]) > 1.3):
-            self.vacuum_on = False; self.ready_time = 0.
-            self.phase = 'UNREACHABLE'; self.reason = '目标超出当前安装工作空间'
+            self.retreat('目标超出安装工作空间，退离并等待')
             return
         q = inverse_kinematics(self.world,command,self.world.command)
         q_next = None if q is None else inverse_kinematics(self.world,pose_command(later,self.approach_gap),q)
         if q is None or q_next is None:
-            self.vacuum_on = False
-            self.ready_time = 0.
-            self.phase = 'UNREACHABLE'; self.reason = '六轴 IK 尚未收敛，保持观察姿态'
+            self.retreat('六轴 IK 未收敛，退离并等待')
             return
         self.velocity = (q_next-q)/.01
         self.desired = q
         self.plan = dict(time=self.time+.025, p=contact.tolist(), sigma=state['sigma'])
-        self.phase = 'COMPENSATE'
-        self.reason = '同步目标速度后沿法向接近' if self.approach_gap > .005 else 'XYZ 预测跟踪与振动补偿'
+        self.phase = 'SOFT_APPROACH' if approach_allowed else 'MATCH_SPEED'
+        self.reason = '限制相对闭合速度，沿法向接近' if approach_allowed else '保留间距，匹配目标速度与法向'
         # Valve command uses vision plus robot proprioception, not target truth.
-        ready = (np.linalg.norm(tool-contact) < .012
-                 and speed_error < .15
+        ready = (self.synchronized_time >= .06 and -.002 <= gap <= .008
+                 and tangent_error < .014 and speed_error < .13
+                 and abs(closing) < .065
                  and alignment > np.cos(np.deg2rad(8))
                  and 2*state['sigma'] < .015
                  and np.max(self.estimator.amplitude) < .008)
-        self.ready_time = self.ready_time+.02 if ready else 0.
+        self.ready_time = self.ready_time+CONTROL_PERIOD if ready else 0.
         if not ready:
             self.vacuum_on = False
         elif self.ready_time >= .06:
             self.vacuum_on = True
             self.phase = 'VACUUM_ON'; self.reason = '抓取门限持续满足，已启动模拟吸盘'
+
+    def retreat(self, reason):
+        self.vacuum_on = False
+        self.ready_time = self.synchronized_time = 0.
+        self.approach_gap = STANDOFF_GAP
+        self.phase = 'WAITING'
+        self.reason = reason if self.last_contact_normal is not None else '等待 XYZ 视觉观测'
+        if self.last_contact_normal is None:
+            return
+        normal = self.last_contact_normal
+        position, _ = self.world.site('wrist_origin')
+        if self.retreat_position is None and not self.returning_to_observe:
+            self.retreat_position = position-.045*normal
+        if not self.returning_to_observe and (position-self.retreat_position)@normal <= .006:
+            self.returning_to_observe = True
+        if not self.returning_to_observe:
+            rotation = self.world.data.xmat[self.world.model.body('wrist').id].reshape(3, 3)
+            goal = flange_command(self.retreat_position, rotation)
+            self.contact_guard = (normal, 0., None)
+        else:
+            self.reason = '已退离，沿低位路径返回观察位置'
+            home = self.world.home_position
+            # Leave room for the camera above the flange during the lateral return.
+            travel_height = home[2]-.075
+            goal = np.r_[home, np.zeros(3)]
+            if np.linalg.norm(position[:2]-home[:2]) > .015:
+                goal[2] = travel_height
+                if position[2] > travel_height+.008:
+                    goal[:2] = position[:2]
+        offset = goal[:3]-position
+        max_offset = .055 if self.returning_to_observe else .025
+        goal[:3] = position+offset*min(1., max_offset/max(np.linalg.norm(offset), 1e-9))
+        self.desired = inverse_kinematics(self.world, goal, self.world.command)
 
     def step(self):
         if self.done: return
@@ -434,8 +567,8 @@ class SpatialSimulation:
             self.observations.append(dict(t_capture=t, x=p[0], y=p[1], z=p[2], accepted=accepted))
             if accepted: self.measurement = p.tolist()
         if self.time+1e-9 >= self.next_control:
-            self.control(); self.next_control = self.time+.02
-        self.world.step(self.desired, self.velocity)
+            self.control(); self.next_control = self.time+CONTROL_PERIOD
+        self.world.step(self.desired, self.velocity, self.contact_guard)
         while self.forecasts and self.forecasts[0][1] <= self.time+1e-9:
             issued, due, predicted = self.forecasts.popleft()
             if not self.attached:
@@ -507,6 +640,9 @@ class SpatialSimulation:
             max_hold_duration_s=self.max_hold_duration, seal_losses=self.seal_losses, max_suction_force_n=self.max_suction_force,
             peak_joint_speed_rad_s=self.world.peak_joint_speed.tolist(),
             peak_actuator_torque_nm=self.world.peak_actuator_torque.tolist(),
+            preseal_contact_impulse_ns=self.world.preseal_contact_impulse,
+            peak_preseal_contact_speed_mps=self.world.peak_preseal_contact_speed,
+            preseal_non_cup_contact=bool(self.world.preseal_non_cup_contact),
             vacuum_output='simulated', interpretation='Synthetic RGB-D, seal pressure and force-limited weld; no hardware validation')
 
     def snapshot(self):

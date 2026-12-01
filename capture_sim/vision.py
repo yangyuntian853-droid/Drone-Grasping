@@ -146,14 +146,27 @@ class TagCamera:
                 points = np.column_stack([(xx-self.K[0,2])*zz/self.K[0,0],(yy-self.K[1,2])*zz/self.K[1,1],zz])
                 origin = np.mean(points,axis=0)
                 normal = np.linalg.svd(points-origin,full_matrices=False)[2][-1]
+                # Remove sparse depth points from other surfaces before deriving
+                # the pad normal used by the approach controller.
+                inliers = np.abs((points-origin)@normal) <= max(.003, 4*noise_m)
+                if inliers.sum() < max(40, .75*len(points)):
+                    return None
+                if not inliers.all():
+                    points = points[inliers]
+                    origin = points.mean(axis=0)
+                    normal = np.linalg.svd(points-origin,full_matrices=False)[2][-1]
                 rays = np.column_stack([(uv[:,0]-self.K[0,2])/self.K[0,0],(uv[:,1]-self.K[1,2])/self.K[1,1],np.ones(4)])
-                lifted = rays*((normal@origin)/(rays@normal))[:,None]
+                incidence = rays@normal
+                if np.min(np.abs(incidence)) < .15 or np.any(incidence*incidence[0] <= 0):
+                    return None
+                lifted = rays*((normal@origin)/incidence)[:,None]
                 x_axis = lifted[1]-lifted[0]; x_axis /= np.linalg.norm(x_axis)
                 z_axis = lifted[0]-lifted[3]; z_axis -= x_axis*(z_axis@x_axis); z_axis /= np.linalg.norm(z_axis)
                 rotation = np.column_stack([x_axis,np.cross(z_axis,x_axis),z_axis])
                 ray = np.array([(center_uv[0]-self.K[0,2])/self.K[0,0],(center_uv[1]-self.K[1,2])/self.K[1,1],1.])
                 surface = ray*(normal@origin)/(normal@ray)
-                sigma = max(.001, noise_m/np.sqrt(len(xx)), error*surface[2]/self.K[0,0])
+                plane_error = np.sqrt(np.mean(((points-origin)@normal)**2))
+                sigma = max(.001, plane_error/np.sqrt(len(points)), error*surface[2]/self.K[0,0])
             center = surface - rotation@np.array([0., -.025, 0.])
         world, cov = camera_point_to_base(center, np.eye(3)*sigma**2, T)
         if self.spatial:
