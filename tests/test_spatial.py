@@ -19,14 +19,148 @@ def test_spatial_vibration_identification_and_future_xyz():
 
 
 def test_spatial_image_keeps_y_and_pose():
-    sim=Simulation(Config(workspace='spatial',camera_profile='d405_wrist',amplitude_deg=10,noise_mm=0,dropout=0))
+    sim=Simulation(Config(workspace='spatial',camera_profile='d405_wrist',
+                          spatial_vision='tag',amplitude_deg=10,noise_mm=0,dropout=0))
     sim.observe()
     assert sim.pending
-    _,_,p,cov,R=sim.pending[0]
+    _, _, source, (p, cov, R, _) = sim.pending[0]
+    assert source == 'tag'
     truth=sim.world.site('target')[0]
     assert abs(truth[1])>.05
     np.testing.assert_allclose(p,truth,atol=.015)
     assert cov.shape==(3,3) and R.shape==(3,3)
+
+
+def test_markerless_depth_tracks_and_seals_a_moving_payload(monkeypatch):
+    from capture_sim.vision import TagCamera
+
+    def unexpected_tag_call(*args, **kwargs):
+        pytest.fail('Depth-only mode initialized the tag/PnP pipeline')
+
+    monkeypatch.setattr(TagCamera, '__init__', unexpected_tag_call)
+    sim = Simulation(Config(workspace='spatial', camera_profile='d405_wrist',
+                            spatial_vision='depth', duration=6))
+    while not sim.done:
+        sim.step()
+    summary = sim.summary()
+    assert summary['hold_success']
+    assert summary['first_vacuum_source'] == 'depth'
+    assert -2 <= summary['first_vacuum_gap_mm'] <= 8
+    assert summary['observations_by_source']['tag'] == 0
+    assert not summary['preseal_non_cup_contact']
+    assert summary['peak_preseal_contact_speed_mps'] < .15
+
+
+def test_spatial_auto_falls_back_when_tag_is_unreadable(monkeypatch):
+    from capture_sim.vision import TagCamera
+
+    monkeypatch.setattr(TagCamera, 'detect', lambda *args: None)
+    sim = Simulation(Config(workspace='spatial', camera_profile='d405_wrist',
+                            spatial_vision='auto', duration=4, amplitude_deg=0))
+    while not sim.done:
+        sim.step()
+    assert sim.summary()['hold_success']
+    assert sim.summary()['first_vacuum_source'] == 'depth'
+    assert any(row['accepted'] and row['source'] == 'depth' for row in sim.observations)
+
+
+def test_depth_distance_can_veto_valve_even_with_a_nearby_pose(monkeypatch):
+    sim = Simulation(Config(workspace='spatial', camera_profile='d405_wrist',
+                            spatial_vision='depth', duration=3, amplitude_deg=0,
+                            dropout=0, occlusion_duration=0))
+    actual_depth_gap = sim.depth_gap
+    observed_near = []
+
+    def depth_plane_recessed(current, tool):
+        gap = actual_depth_gap(current, tool)
+        if gap is None:
+            return None
+        if -.002 <= gap <= .008:
+            observed_near.append(gap)
+        return gap+.025
+
+    monkeypatch.setattr(sim, 'depth_gap', depth_plane_recessed)
+    while not sim.done:
+        sim.step()
+    assert observed_near
+    assert sim.summary()['first_vacuum_source'] is None
+    assert not any(row['vacuum_on'] for row in sim.records)
+
+
+def test_depth_gate_clears_on_missing_depth_after_tracking():
+    sim = Simulation(Config(workspace='spatial', camera_profile='d405_wrist',
+                            spatial_vision='depth', duration=3, amplitude_deg=0,
+                            dropout=0, occlusion_start=1.2, occlusion_duration=3))
+    while not sim.done:
+        sim.step()
+    assert sim.summary()['observations_by_source']['depth'] >= 6
+    assert sim.snapshot()['depth_gap_mm'] is None
+    assert not any(row['vacuum_on'] for row in sim.records)
+
+
+def test_search_changes_view_and_locks_a_target_hidden_at_home():
+    sim = Simulation(Config(workspace='spatial', camera_profile='d405_wrist',
+                            spatial_vision='depth', amplitude_deg=0, camera_up_offset=.16,
+                            dropout=0, occlusion_duration=0, duration=6))
+    home, _ = sim.world.site('wrist_origin')
+    sim.step()
+    assert sim.detected == 0
+    searched_from_new_pose = False
+    while not sim.done:
+        sim.step()
+        if not sim.target_locked:
+            assert not sim.vacuum_on
+        if sim.phase == 'SEARCH_TARGET':
+            wrist, _ = sim.world.site('wrist_origin')
+            searched_from_new_pose |= np.linalg.norm(wrist-home) > .04
+    assert searched_from_new_pose
+    summary = sim.summary()
+    assert summary['lock_count'] == 1
+    assert summary['first_lock_time_s'] > .5
+    assert summary['first_vacuum_source'] == 'depth'
+    assert summary['hold_success']
+    assert not summary['preseal_non_cup_contact']
+    assert summary['peak_preseal_contact_speed_mps'] < .05
+
+
+def test_search_does_not_grasp_without_any_observations():
+    sim = Simulation(Config(workspace='spatial', camera_profile='d405_wrist',
+                            spatial_vision='depth', dropout=1, duration=4))
+    while not sim.done:
+        sim.step()
+    assert sim.summary()['viewpoint_search_used']
+    assert sim.summary()['lock_count'] == 0
+    assert not any(row['vacuum_on'] for row in sim.records)
+    assert not sim.summary()['preseal_non_cup_contact']
+
+
+def test_occlusion_releases_then_reacquires_the_target_lock():
+    sim = Simulation(Config(workspace='spatial', camera_profile='d405_wrist',
+                            spatial_vision='depth', dropout=0, duration=10,
+                            occlusion_start=.7, occlusion_duration=.7))
+    released = False
+    while not sim.done:
+        sim.step()
+        if sim.lock_count == 1 and not sim.target_locked:
+            released = True
+            assert not sim.vacuum_on
+    assert released
+    assert sim.summary()['lock_count'] >= 2
+    assert sim.summary()['hold_success']
+    assert not sim.summary()['preseal_non_cup_contact']
+
+
+@pytest.mark.parametrize('mode, frequency, force', [('auto', 5, 1.25), ('depth', 6, 1)])
+def test_weak_fast_vibration_keeps_a_seal(mode, frequency, force):
+    sim = Simulation(Config(workspace='spatial', camera_profile='d405_wrist',
+                            spatial_vision=mode, vibration_hz=frequency,
+                            vibration_force=force, duration=7))
+    while not sim.done:
+        sim.step()
+    summary = sim.summary()
+    assert summary['hold_success']
+    assert summary['peak_preseal_contact_speed_mps'] < .15
+    assert not summary['preseal_non_cup_contact']
 
 
 def test_vacuum_starts_only_after_contact_gates_and_vents_on_stale():
@@ -134,6 +268,7 @@ def test_expired_vision_prevents_new_suction_command():
     sim.vacuum_on = True
     sim.control()
     assert not sim.vacuum_on and sim.plan is None
+    assert not sim.snapshot()['target_locked']
 
 
 def test_suction_cannot_attach_from_residual_pressure_without_a_seal():
