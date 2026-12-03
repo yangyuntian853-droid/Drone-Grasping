@@ -11,7 +11,8 @@
 <main>
 <aside class="panel controls"><h2>实验设置</h2><small>修改后点击「应用并重置」</small>
 <label for="workspace">工作空间</label><select id="workspace"><option value="spatial">XYZ 空间识别与吸盘控制</option><option value="planar">X–Z 台架基线</option></select><small id="spatialModel"></small><label for="method">预测方法</label><select id="method"><option value="adaptive">扰动自适应 EKF</option><option value="ekf">摆动模型 EKF · 延迟补偿</option><option value="cv">匀速 KF · 延迟补偿</option><option value="reactive">基线 · 保持最近观测位置</option></select>
-<label for="observation">观测来源</label><select id="observation"><option value="image">图像检测 · AprilTag 字典 + PnP</option><option value="position">带噪坐标 · 仅验证估计与控制</option></select>
+<div id="planarObservationSettings"><label for="observation">观测来源</label><select id="observation"><option value="image">图像检测 · AprilTag 字典 + PnP</option><option value="position">带噪坐标 · 仅验证估计与控制</option></select></div>
+<div id="spatialVisionSettings" hidden><label for="spatial_vision">空间视觉识别</label><select id="spatial_vision"><option value="auto">标签优先，深度补充</option><option value="tag">仅标签（AprilTag + PnP）</option><option value="depth">仅深度（无标签）</option></select></div>
 <label for="camera_profile">相机布置</label><select id="camera_profile"><option value="fixed">固定相机 · 原版基线</option><option value="d405_wrist">D405 腕部近距 · 图像与合成深度</option></select>
 <label for="motion_profile">运动状态</label><select id="motion_profile"><option value="free">自由摆动</option><option value="driven">周期外力</option><option value="mixed">多频扰动</option><option value="impulse">短时冲击</option></select><label for="controller">控制策略</label><select id="controller"><option value="compensated">近距晃动补偿</option><option value="window">候选窗口目标 · 基线</option><option value="tracking">局部预测跟踪 · 试验版</option></select>
 <div id="sliders"></div>
@@ -21,16 +22,36 @@
 </aside>
 <section class="content">
 <div class="metrics"><div class="metric"><small>仿真时间</small><div id="time">0.00 <span>s</span></div></div><div class="metric"><small>杯口与底面距离</small><div id="distance">— <span>mm</span></div></div><div class="metric"><small>相对速度</small><div id="speed">— <span>m/s</span></div></div><div class="metric"><small>200 ms 预测 RMSE</small><div id="rmse">— <span>mm</span></div></div></div>
-<div class="panel" id="spatialInfo" hidden><strong id="xyzPosition">XYZ 观测等待中</strong><p id="vibrationInfo"></p><span id="vacuumInfo">模拟吸盘关闭</span></div><div class="panel scene"><div class="scene-head"><strong>捕获工作区 · 同步三维视图</strong><span id="status">等待开始</span></div><div class="view-tools"><button id="view3d" aria-pressed="true">三维</button><button id="view2d" aria-pressed="false">二维 X–Z</button><button id="home3d">复位视角</button><small id="viewHint">拖动旋转 · 滚轮缩放 · 右键平移</small></div><div id="scene3d"></div><canvas id="scene" hidden></canvas><div class="legend"><span><i class="dot" style="background:#f3ba61"></i>实际配重</span><span><i class="dot" style="background:#50dec0"></i>预测轨迹</span><span><i class="dot" style="background:#d496eb"></i>延迟观测</span><span><i class="dot" style="background:#7aaed6"></i>机械臂</span></div></div>
-<div class="bottom"><div class="panel"><h2>跟踪误差 <small>／ mm</small></h2><canvas id="chart"></canvas><div class="row"><small id="quality">观测等待中</small><small id="capture">接触条件尚未成立</small></div><div class="downloads"><a class="download" href="/api/log.csv" download="trajectory.csv">导出轨迹 CSV</a><a class="download" href="/api/summary" download="summary.json">导出实验 JSON</a></div></div><div class="panel"><h2>合成相机画面</h2><img id="camera" alt="用于检测与 PnP 的实际合成图像"><small id="cameraNote">OpenCV AprilTag 字典检测</small></div></div>
+<div class="panel" id="spatialInfo" hidden><strong id="xyzPosition">XYZ 观测等待中</strong><p id="visionInfo">等待有效观测</p><p id="vibrationInfo"></p><span id="vacuumInfo">模拟吸盘关闭</span></div><div class="panel scene"><div class="scene-head"><strong>捕获工作区 · 同步三维视图</strong><span id="status">等待开始</span></div><div class="view-tools"><button id="view3d" aria-pressed="true">三维</button><button id="view2d" aria-pressed="false">二维 X–Z</button><button id="home3d">复位视角</button><small id="viewHint">拖动旋转 · 滚轮缩放 · 右键平移</small></div><div id="scene3d"></div><canvas id="scene" hidden></canvas><div class="legend"><span><i class="dot" style="background:#f3ba61"></i>实际配重</span><span><i class="dot" style="background:#50dec0"></i>预测轨迹</span><span><i class="dot" style="background:#d496eb"></i>延迟观测</span><span><i class="dot" style="background:#7aaed6"></i>机械臂</span></div></div>
+<div class="bottom"><div class="panel"><h2>跟踪误差 <small>／ mm</small></h2><canvas id="chart"></canvas><div class="row"><small id="quality">观测等待中</small><small id="capture">接触条件尚未成立</small></div><div class="downloads"><a class="download" href="/api/log.csv" download="trajectory.csv">导出轨迹 CSV</a><a class="download" href="/api/summary" download="summary.json">导出实验 JSON</a></div></div><div class="panel"><h2>合成相机画面</h2><img id="camera" alt="合成相机观测画面"><small id="cameraNote"></small></div></div>
 <p class="footnote">绿色窗口只表示预测与运动学初筛通过。接触判定使用独立仿真真值检查距离、速度、姿态及持续时间；已启用刚体碰撞；空间模式用独立几何检查确认密封，随后启用有限承载的吸附约束并保持姿态。成功统计要求保持至少 1 秒至实验结束。三维视图按物理引擎的实际几何与位姿同步显示。坐标轴红色为 X、绿色为 Y、蓝色为 Z。</p>
 </section></main>
 <script>
 const $=id=>document.getElementById(id);
-const specs=[['length','摆长',.35,1.15,.05,.8,'m'],['amplitude_deg','初始摆幅',0,65,1,25,'°'],['noise_mm','观测噪声尺度',0,20,.5,3,'mm'],['pixel_noise_px','空间角点噪声',0,3,.1,.2,'px'],['latency_ms','观测延迟',0,500,10,100,'ms'],['dropout','随机丢帧率',0,.8,.05,.05,''],['occlusion_duration','第 4 秒连续遮挡',0,2,.1,.3,'s'],['joint_accel','关节参考加速度',.5,30,.5,20,'rad/s²'],['duration','实验时长',4,30,1,12,'s'],['vibration_hz','空间振动频率',2,8,.5,3,'Hz'],['vibration_force','空间激振力',0,5,.1,0,'N']];
+const specs=[['length','摆长',.35,1.15,.05,.8,'m'],['amplitude_deg','初始摆幅',0,65,1,25,'°'],['noise_mm','观测噪声尺度',0,20,.5,3,'mm'],['pixel_noise_px','空间角点噪声',0,3,.1,.2,'px'],['latency_ms','观测延迟',0,500,10,100,'ms'],['dropout','随机丢帧率',0,.8,.05,.05,''],['occlusion_start','遮挡开始',0,30,.1,4,'s'],['occlusion_duration','遮挡时长',0,2,.1,.3,'s'],['joint_accel','关节参考加速度',.5,30,.5,20,'rad/s²'],['duration','实验时长',4,30,1,12,'s'],['vibration_hz','空间振动频率',2,8,.5,3,'Hz'],['vibration_force','空间激振力',0,5,.05,0,'N']];
 for(const [key,title,min,max,step,value,unit] of specs){const box=document.createElement('div');box.innerHTML=`<label for="${key}" class="row"><span>${title}</span><output id="${key}_value">${value} ${unit}</output></label><input id="${key}" type="range" min="${min}" max="${max}" step="${step}" value="${value}">`;$('sliders').append(box);$(key).oninput=()=>$(key+'_value').textContent=$(key).value+' '+unit;}
 let running=false,busy=false,state=null,history=[],frame=0;
 let sceneView=null;
+const visionLabels={tag:'AprilTag + PnP',depth:'三维深度'};
+const depthLabels={
+    valid_box_face:'已识别配重面',
+    insufficient_depth:'有效深度不足',
+    no_supported_box_face:'配重轮廓未确认',
+    ambiguous_targets:'多个候选，等待消歧',
+};
+function updateWorkspaceInputs(){
+    const spatial=$('workspace').value==='spatial';
+    const wristDepth=spatial&&$('camera_profile').value==='d405_wrist';
+    $('spatialVisionSettings').hidden=!wristDepth;
+    $('planarObservationSettings').hidden=spatial;
+    $('spatial_vision').disabled=!wristDepth;
+    $('observation').disabled=spatial;
+    $('pixel_noise_px').disabled=!spatial||(wristDepth&&$('spatial_vision').value==='depth');
+    $('method').disabled=spatial;
+    $('controller').disabled=spatial;
+    $('spatialModel').textContent=spatial?'i16 六转动关节 · XYZ 预测与分阶段接近':'平面算法比较';
+    if(spatial)$('observation').value='image';
+}
 async function request(path,body){const r=await fetch(path,body===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});const data=await r.json();if(!r.ok)throw Error(data.error||r.statusText);return data;}
 function canvas(id){const el=$(id),r=el.getBoundingClientRect(),d=devicePixelRatio||1;if(el.width!==Math.round(r.width*d)||el.height!==Math.round(r.height*d)){el.width=Math.round(r.width*d);el.height=Math.round(r.height*d);}const c=el.getContext('2d');c.setTransform(d,0,0,d,0,0);c.clearRect(0,0,r.width,r.height);return[c,r.width,r.height];}
 function draw(){if(!state)return;const[c,w,h]=canvas('scene');const scale=Math.min(w/2.7,(h-30)/1.95),ox=w*.48,oy=h-20;const xy=p=>[ox+p[0]*scale,oy-p[1]*scale];
@@ -56,20 +77,38 @@ const[ch,cw,hh]=canvas('chart');const max=Math.max(100,...history.map(v=>v[1]));
 }
 function update(s){
 const spatial=s.config.workspace==='spatial';$('spatialInfo').hidden=!spatial;
-$('spatialModel').textContent=spatial?'i16 六转动关节 · XYZ 预测与分阶段接近':'平面算法比较';
-$('pixel_noise_px').disabled=!spatial;$('method').disabled=spatial;$('controller').disabled=spatial;$('observation').disabled=spatial;
-if(spatial){$('xyzPosition').textContent='视觉世界 XYZ / m：'+(s.estimate?.p_m?.map(v=>v.toFixed(3)).join('，')??'等待观测');$('vibrationInfo').textContent='可辨振动频率 '+s.vibration_hz.toFixed(1)+' Hz · 三轴振幅 '+s.vibration_amplitude_mm.map(v=>v.toFixed(1)).join(' / ')+' mm';$('vacuumInfo').textContent=(s.vacuum_on?'模拟吸盘已启动':'模拟吸盘关闭')+' · 模拟负压 '+s.pressure_kpa.toFixed(1)+' kPa · 持续保持 '+s.hold_duration_s.toFixed(2)+' s';}
+if(spatial){
+    const source=visionLabels[s.vision_source]??'等待有效观测';
+    const gap=Number.isFinite(s.depth_gap_mm)?s.depth_gap_mm.toFixed(1)+' mm':'—';
+    $('xyzPosition').textContent='视觉世界 XYZ / m：'+(s.estimate?.p_m?.map(v=>v.toFixed(3)).join('，')??'等待观测');
+    const lock=s.target_locked?'已锁定目标':s.phase==='SEARCH_TARGET'?'正在搜索':'等待锁定';
+    $('visionInfo').textContent=lock+' · '+source+' · 深度估计法向间隙 '+gap;
+    $('vibrationInfo').textContent='可辨振动频率 '+s.vibration_hz.toFixed(1)+' Hz · 三轴振幅 '+s.vibration_amplitude_mm.map(v=>v.toFixed(1)).join(' / ')+' mm';
+    $('vacuumInfo').textContent=(s.vacuum_on?'模拟吸盘已启动':'模拟吸盘关闭')+' · 模拟负压 '+s.pressure_kpa.toFixed(1)+' kPa · 持续保持 '+s.hold_duration_s.toFixed(2)+' s';
+}
 state=s;sceneView?.update(s);$('time').innerHTML=s.t.toFixed(2)+' <span>s</span>';$('distance').innerHTML=s.tracking_mm.toFixed(1)+' <span>mm</span>';$('speed').innerHTML=s.relative_speed.toFixed(2)+' <span>m/s</span>';$('rmse').innerHTML=(s.summary.forecast_rmse_mm?.toFixed(1)??'—')+' <span>mm</span>';$('status').textContent=s.done?'实验结束':s.reason;$('quality').textContent=`观测年龄 ${s.age_ms?.toFixed(0)??'—'} ms · 检测 ${(100*s.summary.detection_rate).toFixed(0)}%`;$('capture').textContent=s.capture_time===null?'接触条件尚未成立':`${s.capture_time.toFixed(2)} s 首次满足接触条件`;if(spatial){
     $('capture').textContent=s.summary.hold_success
         ? `吸附保持成功 · ${s.hold_duration_s.toFixed(2)} s`
         : s.attached ? '已密封，正在验证保持' : s.capture_time===null ? '等待密封确认' : '发生脱附，重新接近';
 }
-$('capture').className=(spatial?s.summary.hold_success:s.capture_time!==null)?'success':'';$('cameraNote').textContent=s.config.observation==='image'?(s.config.camera_profile==='d405_wrist'?'腕部合成 RGB-D · '+s.camera_visibility:'固定相机合成图像'):'坐标模式：未运行图像检测';if(!history.length||history.at(-1)[0]!==s.t)history.push([s.t,s.tracking_mm]);if(frame++%5===0)$('camera').src='/api/camera?t='+Date.now();draw();}
+$('capture').className=(spatial?s.summary.hold_success:s.capture_time!==null)?'success':'';
+const cameraName=s.config.camera_profile==='d405_wrist'?'腕部合成 RGB-D':spatial?'固定相机合成 RGB-D':'固定相机合成图像';
+const previewSource=s.camera_image_source??s.config.spatial_vision;
+const previewName=spatial&&previewSource==='depth'?'合成深度图 · 越近越亮':cameraName;
+const previewStatus=previewSource==='depth'
+    ? depthLabels[s.depth_detection_reason]??s.camera_visibility : s.camera_visibility;
+const showsVisibility=spatial||s.config.camera_profile==='d405_wrist';
+$('cameraNote').textContent=s.config.observation==='image'
+    ? previewName+(showsVisibility?' · '+previewStatus:'')
+    : '坐标模式：未运行图像检测';
+if(!history.length||history.at(-1)[0]!==s.t)history.push([s.t,s.tracking_mm]);if(frame++%5===0)$('camera').src='/api/camera?t='+Date.now();draw();}
 $('toggle').onclick=()=>{if(state?.done)return;running=!running;$('toggle').textContent=running?'暂停':'继续';};
-$('workspace').onchange=()=>{if($('workspace').value==='spatial')$('observation').value='image';};
-$('reset').onclick=async()=>{if(busy)return;running=false;busy=true;$('reset').disabled=true;try{const config={workspace:$('workspace').value,vibration_hz:Number($('vibration_hz').value),vibration_force:Number($('vibration_force').value),method:$('method').value,observation:$('observation').value,camera_profile:$('camera_profile').value,controller:$('controller').value,motion_profile:$('motion_profile').value,seed:Number($('seed').value)};for(const[s]of specs)config[s]=Number($(s).value);const data=await request('/api/reset',config);history=[];update(data);$('error').textContent='';$('toggle').textContent='开始';}catch(e){$('error').textContent=e.message;}finally{busy=false;$('reset').disabled=false;}};
+$('workspace').onchange=updateWorkspaceInputs;
+$('camera_profile').onchange=updateWorkspaceInputs;
+$('spatial_vision').onchange=updateWorkspaceInputs;
+$('reset').onclick=async()=>{if(busy)return;running=false;busy=true;$('reset').disabled=true;try{const config={workspace:$('workspace').value,spatial_vision:$('spatial_vision').disabled?'auto':$('spatial_vision').value,method:$('method').value,observation:$('observation').value,camera_profile:$('camera_profile').value,controller:$('controller').value,motion_profile:$('motion_profile').value,seed:Number($('seed').value)};for(const[s]of specs)config[s]=Number($(s).value);const data=await request('/api/reset',config);history=[];update(data);$('error').textContent='';$('toggle').textContent='开始';}catch(e){$('error').textContent=e.message;}finally{busy=false;$('reset').disabled=false;}};
 async function tick(){if(running&&!busy){busy=true;try{const s=await request('/api/step',{});update(s);if(s.done){running=false;$('toggle').textContent='已结束';}}catch(e){running=false;$('error').textContent=e.message;}finally{busy=false;}}setTimeout(tick,25);}
-request('/api/state').then(s=>{for(const key of ['workspace','method','observation','camera_profile','controller','motion_profile','seed'])$(key).value=s.config[key];for(const[key,,,,,,unit] of specs){$(key).value=s.config[key];$(key+'_value').textContent=s.config[key]+' '+unit;}update(s);}).catch(e=>$('error').textContent=e.message);window.addEventListener('resize',draw);tick();
+request('/api/state').then(s=>{for(const key of ['workspace','method','observation','camera_profile','controller','motion_profile','seed'])$(key).value=s.config[key];$('spatial_vision').value=s.config.spatial_vision??'auto';for(const[key,,,,,,unit] of specs){$(key).value=s.config[key];$(key+'_value').textContent=s.config[key]+' '+unit;}updateWorkspaceInputs();update(s);}).catch(e=>$('error').textContent=e.message);window.addEventListener('resize',draw);tick();
 function selectView(use3d){$('scene3d').hidden=!use3d;$('scene').hidden=use3d;$('view3d').setAttribute('aria-pressed',String(use3d));$('view2d').setAttribute('aria-pressed',String(!use3d));$('home3d').hidden=!use3d;$('viewHint').textContent=use3d?'拖动旋转 · 滚轮缩放 · 右键平移':'X–Z 平面投影';draw();}
 $('view3d').onclick=()=>selectView(true);
 $('view2d').onclick=()=>selectView(false);
