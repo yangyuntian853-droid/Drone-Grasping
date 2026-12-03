@@ -2,6 +2,9 @@ from dataclasses import asdict, dataclass
 import math
 
 
+SPATIAL_VISION_MODES = ('auto', 'tag', 'depth')
+
+
 @dataclass(frozen=True)
 class Config:
     length: float = 0.8
@@ -43,6 +46,7 @@ class Config:
     disturbance_noise: float = 0.1
     compensation_lead: float = 0.04
     compensation_radius: float = 0.08
+    spatial_vision: str = 'auto'
 
     def __post_init__(self):
         if self.joint_accel is None:
@@ -60,6 +64,11 @@ class Config:
             raise ValueError('Spatial mode requires image observations for target orientation')
         if self.workspace not in {'planar', 'spatial'}:
             raise ValueError('workspace must be planar or spatial')
+        if self.spatial_vision not in SPATIAL_VISION_MODES:
+            raise ValueError('spatial_vision must be auto, tag or depth')
+        if (self.workspace == 'spatial' and self.spatial_vision == 'depth'
+                and self.camera_profile != 'd405_wrist'):
+            raise ValueError('Spatial depth-only mode requires the d405_wrist camera profile')
         ranges.update(vibration_hz=(2, 8), vibration_force=(0, 10), pixel_noise_px=(0, 3))
         ranges.update(initial_speed=(-3, 3), disturbance_nm=(0, .5),
                       disturbance_hz=(.1, 4), disturbance_noise=(.01, 100),

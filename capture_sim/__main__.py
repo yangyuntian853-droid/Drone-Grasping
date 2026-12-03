@@ -3,7 +3,7 @@ import csv
 import json
 from pathlib import Path
 import time
-from .config import Config
+from .config import Config, SPATIAL_VISION_MODES
 from .simulation import Simulation
 
 
@@ -64,6 +64,8 @@ def main():
     parser.add_argument('--motion-profile', choices=['free', 'driven', 'mixed', 'impulse'], default='free')
     parser.add_argument('--initial-speed', type=float, default=0.)
     parser.add_argument('--workspace', choices=['planar','spatial'], default='planar')
+    parser.add_argument('--spatial-vision', choices=SPATIAL_VISION_MODES, default=Config.spatial_vision,
+                        help='Spatial pose observations: prefer tags with depth fallback, tags only, or depth only')
     parser.add_argument('--vibration-hz', type=float, default=3.)
     parser.add_argument('--vibration-force', type=float, default=0.)
     args = parser.parse_args()
@@ -71,14 +73,16 @@ def main():
         from .server import serve
         serve(args.port, args.open_browser, Config(workspace=args.workspace, vibration_hz=args.vibration_hz, vibration_force=args.vibration_force, camera_profile=args.camera_profile,
               controller=args.controller, motion_profile=args.motion_profile, initial_speed=args.initial_speed, method=args.method, observation=args.observation,
-              duration=args.duration)); return
+              duration=args.duration, spatial_vision=args.spatial_vision)); return
     if args.command == 'benchmark' and args.workspace == 'spatial':
         parser.error('Spatial mode uses its dedicated XYZ estimator; use run or spatial tests for validation')
     if args.command == 'benchmark':
         if not 1 <= args.seeds <= 100: parser.error('--seeds must be 1..100')
         benchmark(args); return
     sim = Simulation(Config(method=args.method, observation=args.observation, duration=args.duration,
-                            camera_profile=args.camera_profile, controller=args.controller, workspace=args.workspace, vibration_hz=args.vibration_hz, vibration_force=args.vibration_force, motion_profile=args.motion_profile, initial_speed=args.initial_speed))
+                            camera_profile=args.camera_profile, controller=args.controller, workspace=args.workspace,
+                            vibration_hz=args.vibration_hz, vibration_force=args.vibration_force, motion_profile=args.motion_profile,
+                            initial_speed=args.initial_speed, spatial_vision=args.spatial_vision))
     if args.command == 'viewer':
         import mujoco.viewer
         with mujoco.viewer.launch_passive(sim.world.model, sim.world.data) as viewer:

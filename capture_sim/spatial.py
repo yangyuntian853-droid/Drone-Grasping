@@ -3,15 +3,22 @@ from collections import deque
 import cv2
 import mujoco
 import numpy as np
-from .vision import TagCamera
+from .vision import DepthCamera, PAYLOAD_HALF_EXTENTS, TagCamera
 from .world import World
 from .aubo import JOINTS, KP, KV, SPEED_LIMITS, robot_xml, actuators_xml, inverse_kinematics
+from .reacquisition import WristViewpointSearch
 
 CONTROL_PERIOD = .02
+CONTROL_LEAD = .025
 STANDOFF_GAP = .08
 SEAL_GAP = .0015
 FINAL_CLOSING_SPEED = .035
 RETREAT_SPEED = .14
+PAD_OFFSET = PAYLOAD_HALF_EXTENTS[2]
+PIVOT = np.array([0., 0., 1.7])
+VALVE_GAP_MIN = -.002
+VALVE_GAP_MAX = .008
+LOCK_OBSERVATIONS = 6
 
 
 class SpatialEstimator:
@@ -24,11 +31,16 @@ class SpatialEstimator:
         self.angular_velocity = np.zeros(3)
         self.frequency = 0.
         self.amplitude = np.zeros(3)
+        self.harmonic = None
+        self.locked_frequency = 0.
+        self.proposed_frequency = 0.
+        self.proposed_updates = 0
+        self.clean_filter = None
         self.coefficients = None
         self.filter_state = None
         self.filter_cov = None
 
-    def update(self, timestamp, position, covariance, rotation):
+    def update(self, timestamp, position, covariance, rotation, *, source_changed=False):
         p, R, rotation = np.asarray(position), np.asarray(covariance), np.asarray(rotation)
         if (p.shape != (3,) or R.shape != (3, 3) or rotation.shape != (3, 3)
                 or not np.isfinite(timestamp) or not np.isfinite(p).all()
@@ -48,15 +60,19 @@ class SpatialEstimator:
             if np.linalg.norm(p-self.samples[-1][1]) > 3*elapsed+.03:
                 self.rejected += 1
                 return False
-        self.update_filter(timestamp,p,R)
-        if self.t is not None and self.samples:
+        innovation = self.update_filter(timestamp,p,R)
+        if source_changed:
+            # The depth fit measures a pad normal; its in-plane axes use a
+            # canonical convention and can differ from the tag's body axes.
+            self.angular_velocity[:] = 0.
+        elif self.t is not None and self.samples:
             delta, _ = cv2.Rodrigues(rotation@self.rotation.T)
             observed = delta[:,0]/(timestamp-self.t)
             observed *= min(1., 3./max(np.linalg.norm(observed), 1e-9))
             self.angular_velocity = .7*self.angular_velocity+.3*observed
         self.t = timestamp
         self.rotation = rotation.copy()
-        self.samples.append((timestamp, p.copy(), float(np.trace(R)/3)))
+        self.samples.append((timestamp, p.copy(), float(np.trace(R)/3), innovation))
         self.accepted += 1
         self.fit()
         return True
@@ -64,37 +80,112 @@ class SpatialEstimator:
     def fit(self):
         times = np.array([s[0]-self.t for s in self.samples])
         values = np.array([s[1] for s in self.samples])
-        self.frequency = 0.
-        self.amplitude = np.zeros(3)
-        degree = min(4, len(times)-1)
-        design = np.column_stack([times**i for i in range(degree+1)])
-        self.coefficients = np.linalg.lstsq(design, values, rcond=None)[0]
-        self.degree = degree
-        residual = values-design@self.coefficients
-        self.variance = max(np.mean(residual**2), np.mean([s[2] for s in self.samples]))
-        # A full second and at least two cycles are needed before declaring vibration.
-        if len(times) < 24 or times[-1]-times[0] < .75:
-            self.fit_trend(times, values)
+        self.fit_trend(times, values)
+        span = -times[0]
+        if len(times) < 24 or span < 1.:
+            self.frequency = self.locked_frequency = self.proposed_frequency = 0.
+            self.proposed_updates = 0
+            self.amplitude = np.zeros(3)
+            self.harmonic = self.clean_filter = None
             return
-        best_error = np.mean(residual**2)
-        for frequency in np.arange(2., min(8., self.c.fps*.4)+.01, .5):
-            if frequency*(times[-1]-times[0]) < 2.5:
+
+        # Remove smooth swing and trend from position and raw EKF innovations.
+        # A repeatable sub-noise displacement accumulates evidence across frames.
+        trend = np.polynomial.legendre.legvander(2*times/span+1, 9)
+        orthogonal_trend, _ = np.linalg.qr(trend)
+        residual = values-orthogonal_trend@(orthogonal_trend.T@values)
+        innovations = np.array([s[3] for s in self.samples])
+        model_residual = innovations-orthogonal_trend@(orthogonal_trend.T@innovations)
+        use_model_evidence = self.on_swing_shell(self.filter_state)
+        max_freq = min(8., .4*min(self.c.fps, (len(times)-1)/span))
+        fits = {}
+        low_frequency_score = 0.
+        for frequency in np.arange(1.5, max_freq+1e-9, .25):
+            if frequency >= 2. and frequency*span < 2.5:
                 continue
             phase = 2*np.pi*frequency*times
-            candidate = np.column_stack([design, np.sin(phase), np.cos(phase)])
-            coefficients = np.linalg.lstsq(candidate, values, rcond=None)[0]
-            amplitude = np.linalg.norm(coefficients[-2:], axis=0)
-            error = np.mean((values-candidate@coefficients)**2)
-            if (error < best_error*.3 and np.max(amplitude) < .008
-                    and np.max(amplitude) > 2*np.sqrt(np.mean([s[2] for s in self.samples]))):
-                self.frequency = frequency
-                self.amplitude = amplitude
-                self.coefficients = coefficients
-                best_error = error
-        self.variance = max(best_error, np.mean([s[2] for s in self.samples]))
+            harmonic_basis = np.column_stack((np.sin(phase), np.cos(phase)))
+            basis = harmonic_basis-orthogonal_trend@(orthogonal_trend.T@harmonic_basis)
+            score, harmonic = self.harmonic_evidence(residual, basis)
+            if frequency < 2.:
+                # Test slow forcing as a competing explanation without using it
+                # for compensation. Otherwise leakage can pin the fit to 2 Hz.
+                low_frequency_score = max(low_frequency_score, score)
+                continue
+            if score < 1.3*low_frequency_score+3:
+                continue
+            amplitude = np.max(np.linalg.norm(harmonic, axis=0))
+            if not .00035 <= amplitude < .008:
+                continue
+            if use_model_evidence:
+                # Smooth large-angle swing can have higher harmonics in XYZ.
+                # Those harmonics should not appear in the physical predictions' errors.
+                innovation_score, _ = self.harmonic_evidence(model_residual, basis)
+                if innovation_score < 18.:
+                    continue
+            fits[float(frequency)] = (score, harmonic)
 
-        if not self.frequency:
-            self.fit_trend(times, values)
+        previous_frequency = self.locked_frequency
+        self.update_vibration_lock(fits)
+        if self.locked_frequency not in fits:
+            self.frequency = 0.
+            self.amplitude = np.zeros(3)
+            self.harmonic = self.clean_filter = None
+            return
+        self.frequency = self.locked_frequency
+        _, self.harmonic = fits[self.frequency]
+        self.amplitude = np.linalg.norm(self.harmonic, axis=0)
+        phase = 2*np.pi*self.frequency*times
+        clean = values-np.column_stack((np.sin(phase), np.cos(phase)))@self.harmonic
+        self.fit_trend(times, clean)
+        self.update_clean_filter(times, clean, self.frequency != previous_frequency)
+
+    @staticmethod
+    def harmonic_evidence(residual, basis):
+        harmonic = np.linalg.lstsq(basis, residual, rcond=None)[0]
+        remaining = residual-basis@harmonic
+        noise_floor = residual.size*.00025**2
+        score = residual.size*np.log(max(np.sum(residual**2), 1e-12)
+                                     / max(np.sum(remaining**2), noise_floor))
+        return score, harmonic
+
+    def update_vibration_lock(self, fits):
+        best = max(fits, key=lambda frequency: fits[frequency][0], default=0.)
+        best_score = fits.get(best, (0., None))[0]
+        locked_score = fits.get(self.locked_frequency, (0., None))[0]
+        if self.locked_frequency and locked_score >= 22 and locked_score >= .8*best_score:
+            best = self.locked_frequency
+        elif best_score < 29:
+            best = 0.
+        if best == self.locked_frequency:
+            self.proposed_frequency = best
+            self.proposed_updates = 0
+            return
+        if best == self.proposed_frequency:
+            self.proposed_updates += 1
+        else:
+            self.proposed_frequency = best
+            self.proposed_updates = 1
+        if self.proposed_updates >= (3 if best else 5):
+            self.locked_frequency = best
+            self.proposed_updates = 0
+
+    def update_clean_filter(self, times, values, frequency_changed):
+        # Use a second physical filter on the de-vibrated measurements. The raw
+        # filter remains independent so it can test and take over after a lost fit.
+        if self.clean_filter is None or frequency_changed:
+            start = len(times)-10
+            state = np.r_[values[start], np.zeros(3)]
+            variance = self.samples[-1][2]
+            covariance = np.diag([variance, variance, variance, 1., 1., 1.])
+        else:
+            start = len(times)-2
+            state, covariance = self.clean_filter
+        for i in range(start+1, len(times)):
+            measurement_cov = np.eye(3)*self.samples[i][2]
+            state, covariance, _ = self.correct_filter(
+                state, covariance, times[i]-times[i-1], values[i], measurement_cov)
+        self.clean_filter = state, covariance
 
     def fit_trend(self, times, values):
         # Local curvature predicts the swing; long windows smear its phase.
@@ -108,9 +199,8 @@ class SpatialEstimator:
 
     def propagate_filter(self, state, covariance, duration):
         state, covariance = state.copy(), covariance.copy()
-        pivot = np.array([0.,0.,1.7])
         def dynamics(x):
-            r=x[:3]-pivot; v=x[3:]; radius2=max(r@r,.01)
+            r=x[:3]-PIVOT; v=x[3:]; radius2=max(r@r,.01)
             gravity=np.array([0.,0.,-9.81])
             acceleration=gravity-r*((r@gravity+v@v)/radius2)-.05/(.3*self.c.length**2+.001)*v
             return np.r_[v,acceleration]
@@ -129,38 +219,51 @@ class SpatialEstimator:
         if self.filter_state is None:
             self.filter_state=np.r_[p,np.zeros(3)]
             self.filter_cov=np.diag([*np.diag(R),1.,1.,1.])
-            return
-        x,P=self.propagate_filter(self.filter_state,self.filter_cov,t-self.t)
+            return np.zeros(3)
+        self.filter_state, self.filter_cov, innovation = self.correct_filter(
+            self.filter_state, self.filter_cov, t-self.t, p, R)
+        return innovation
+
+    def correct_filter(self, state, covariance, dt, p, R):
+        x,P=self.propagate_filter(state,covariance,dt)
         S=P[:3,:3]+R
         K=np.linalg.solve(S,P[:3,:]).T
-        self.filter_state=x+K@(p-x[:3])
         H=np.eye(3,6); A=np.eye(6)-K@H
-        self.filter_cov=A@P@A.T+K@R@K.T
+        innovation = p-x[:3]
+        return x+K@innovation, A@P@A.T+K@R@K.T, innovation
+
+    def on_swing_shell(self, state):
+        return abs(np.linalg.norm(state[:3]-PIVOT)-self.c.length) < .025
+
+    def predict_harmonic(self, dt):
+        if self.harmonic is None:
+            return np.zeros(3), np.zeros(3)
+        w = 2*np.pi*self.frequency
+        s, c = np.sin(w*dt), np.cos(w*dt)
+        return np.array([s, c])@self.harmonic, w*np.array([c, -s])@self.harmonic
 
     def predict(self, timestamp):
         if self.t is None:
             return None
         dt = max(0., timestamp-self.t)
-        if not self.frequency and abs(np.linalg.norm(self.filter_state[:3]-[0,0,1.7])-self.c.length) < .025:
-            x,P=self.propagate_filter(self.filter_state,self.filter_cov,dt)
+        swing_state, swing_cov = self.clean_filter or (self.filter_state, self.filter_cov)
+        vibration_position, vibration_velocity = self.predict_harmonic(dt)
+        if self.on_swing_shell(swing_state):
+            x,P=self.propagate_filter(swing_state,swing_cov,dt)
             # Propagate the measured orientation by the swing's predicted change.
             # Snapping to the model's absolute normal makes the cup jump when
             # switching between the swing fit and the local trend.
-            normal=np.array([0.,0.,1.7])-self.filter_state[:3]; normal/=np.linalg.norm(normal)
-            next_normal=np.array([0.,0.,1.7])-x[:3]; next_normal/=np.linalg.norm(next_normal)
+            normal=PIVOT-swing_state[:3]; normal/=np.linalg.norm(normal)
+            next_normal=PIVOT-x[:3]; next_normal/=np.linalg.norm(next_normal)
             axis=np.cross(normal,next_normal)
             angle=np.arctan2(np.linalg.norm(axis),normal@next_normal)
             turn=cv2.Rodrigues(axis/max(np.linalg.norm(axis),1e-9)*angle)[0]
-            return dict(p=x[:3],v=x[3:],rotation=turn@self.rotation,
+            return dict(p=x[:3]+vibration_position,v=x[3:]+vibration_velocity,rotation=turn@self.rotation,
                         sigma=float(np.sqrt(np.linalg.eigvalsh(P[:3,:3]).max())),cov=P[:3,:3])
         basis = [dt**i for i in range(self.degree+1)]
         derivative = [0.] + [i*dt**(i-1) for i in range(1, self.degree+1)]
-        if self.frequency:
-            w = 2*np.pi*self.frequency
-            basis += [np.sin(w*dt), np.cos(w*dt)]
-            derivative += [w*np.cos(w*dt), -w*np.sin(w*dt)]
-        p = np.array(basis)@self.coefficients
-        v = np.array(derivative)@self.coefficients
+        p = np.array(basis)@self.coefficients+vibration_position
+        v = np.array(derivative)@self.coefficients+vibration_velocity
         sigma = np.sqrt(self.variance)*(1+4*dt)+.1*dt*dt
         turn, _ = cv2.Rodrigues(self.angular_velocity*min(dt,.2))
         return dict(p=p, v=v, rotation=turn@self.rotation, sigma=sigma,
@@ -194,8 +297,8 @@ class SpatialWorld:
             <joint name="vx" type="slide" axis="1 0 0" stiffness="1000" damping="3"/>
             <joint name="vy" type="slide" axis="0 1 0" stiffness="1000" damping="3"/>
             <joint name="vz" type="slide" axis="0 0 1" stiffness="1000" damping="3"/>
-            <geom name="payload" type="box" size=".065 .025 .065" mass=".3" rgba=".95 .65 .2 1"/>
-            <site name="target"/><site name="pad" pos="0 0 -.065"/>
+            <geom name="payload" type="box" size="{' '.join(map(str, PAYLOAD_HALF_EXTENTS))}" mass=".3" rgba=".95 .65 .2 1"/>
+            <site name="target"/><site name="pad" pos="0 0 {-PAD_OFFSET}"/>
           </body>
         </body>
         {robot_xml(tool_xml)}
@@ -359,7 +462,7 @@ def pose_command(state, gap):
     x_axis = np.array([1.,0.,0.])-normal*normal[0]
     x_axis /= np.linalg.norm(x_axis)
     R = np.column_stack([x_axis,np.cross(normal,x_axis),normal])
-    wrist = state['p']-R[:, 2]*(.065+.06+gap)
+    wrist = state['p']-R[:, 2]*(PAD_OFFSET+.06+gap)
     return flange_command(wrist, R)
 
 
@@ -374,9 +477,14 @@ class SpatialSimulation:
     def __init__(self, config):
         self.c = config
         self.world = SpatialWorld(config)
-        self.camera = TagCamera(config.camera_profile, spatial=True, pixel_noise_px=config.pixel_noise_px)
+        self.tag_camera = (None if config.spatial_vision == 'depth' else
+                           TagCamera(config.camera_profile, spatial=True, pixel_noise_px=config.pixel_noise_px))
+        self.depth_camera = (DepthCamera(pivot=PIVOT)
+                             if config.camera_profile == 'd405_wrist' and config.spatial_vision != 'tag' else None)
+        self.camera = self.tag_camera or self.depth_camera
         self.estimator = SpatialEstimator(config)
         self.rng = np.random.default_rng(config.seed)
+        self.depth_rng = np.random.default_rng(np.random.SeedSequence([config.seed, 1]))
         self.pending = deque()
         self.trace = deque(maxlen=180)
         self.records = []; self.observations = []; self.prediction_records = []
@@ -385,8 +493,24 @@ class SpatialSimulation:
         self.frames = self.detected = 0
         self.phase = 'WAITING'; self.reason = '等待 XYZ 视觉观测'
         self.plan = None; self.measurement = None
+        self.vision_source = None
+        self.observations_by_source = {'tag': 0, 'depth': 0}
+        self.depth_frame_valid = False
+        self.depth_gap_m = None
+        self.viewpoint_search = (WristViewpointSearch(self.world, PIVOT)
+                                 if config.camera_profile == 'd405_wrist' else None)
+        self.target_locked = False
+        self.lock_frames = 0
+        self.lock_after = 0.
+        self.lock_count = 0
+        self.first_lock_time = None
+        self.search_used = False
+        self.aligning_from_search = False
         self.vacuum_on = False; self.pressure_kpa = 0.
         self.ready_time = self.sealing = 0.
+        self.ready_capture_time = None
+        self.first_vacuum_source = None
+        self.first_vacuum_gap_mm = None
         self.capture_time = None
         self.max_penetration = 0.
         self.approach_gap = STANDOFF_GAP
@@ -412,27 +536,96 @@ class SpatialSimulation:
     def done(self):
         return self.time >= self.c.duration-1e-9
 
+    @property
+    def observation_fresh(self):
+        return self.estimator.t is not None and self.time-self.estimator.t <= self.c.max_age
+
     def observe(self):
         t = self.time
         p = self.world.site('target')[0]
         R = self.world.target_rotation()
-        if self.c.camera_profile == 'd405_wrist':
-            self.camera.set_pose(self.world.camera_pose())
+        wrist_pose = self.world.camera_pose() if self.c.camera_profile == 'd405_wrist' else None
         hidden = self.rng.random() < self.c.dropout or self.c.occlusion_start <= t < self.c.occlusion_start+self.c.occlusion_duration
-        corners = self.camera.project(p, R)[0]
-        hidden = hidden or self.world.camera_occluded(self.camera.C, corners)
-        frame = self.camera.render(p, R, self.rng, self.c.noise_mm/1000, hidden)
-        # Even spatial testing uses the image detector for orientation.
-        result = self.camera.detect(frame, self.c.noise_mm/1000)
+        noise_m = self.c.noise_mm/1000
+        result = None
+        source = 'tag'
+        if self.tag_camera is not None:
+            camera = self.tag_camera
+            if wrist_pose is not None:
+                camera.set_pose(wrist_pose)
+            corners = camera.project(p, R)[0]
+            tag_hidden = hidden or self.world.camera_occluded(camera.C, corners)
+            frame = camera.render(p, R, self.rng, noise_m, tag_hidden)
+            result = camera.detect(frame, noise_m)
+            self.camera = camera
+        if result is None and self.depth_camera is not None:
+            source = 'depth'
+            camera = self.depth_camera
+            if wrist_pose is not None:
+                camera.set_pose(wrist_pose)
+            depth_hidden = hidden or self.world.camera_occluded(camera.C, camera.visibility_points(p, R))
+            depth = camera.render(p, R, self.depth_rng, noise_m, depth_hidden)
+            result = camera.detect(depth, noise_m)
+            self.camera = camera
         self.frames += 1
         if result is not None:
-            position, covariance, rotation, error = result
-            self.pending.append((t+self.c.latency_ms/1000, t, position, covariance, rotation))
             self.detected += 1
+        # Deliver invalid depth samples too, so the valve gate can distinguish a
+        # missed detection from a new measurement that has yet to arrive.
+        if result is not None or source == 'depth':
+            self.pending.append((t+self.c.latency_ms/1000, t, source, result))
+
+    def deliver_observations(self):
+        while self.pending and self.pending[0][0] <= self.time+1e-9:
+            _, capture_time, source, result = self.pending.popleft()
+            if result is None:
+                self.depth_frame_valid = False
+                continue
+            position, covariance, rotation, _ = result
+            changed = self.vision_source is not None and source != self.vision_source
+            # The expected swing shell helps reject a similar-looking object
+            # outside the calibrated working region.
+            in_workspace = source != 'depth' or abs(np.linalg.norm(position-PIVOT)-self.c.length) <= .06
+            accepted = bool(in_workspace and self.estimator.update(
+                capture_time, position, covariance, rotation, source_changed=changed))
+            if source == 'depth':
+                self.depth_frame_valid = accepted
+            self.observations.append(dict(t_capture=capture_time, t_delivery=self.time,
+                x=position[0], y=position[1], z=position[2], source=source, accepted=accepted))
+            if accepted:
+                self.measurement = position.tolist()
+                self.vision_source = source
+                self.observations_by_source[source] += 1
+                if not self.target_locked and capture_time >= self.lock_after:
+                    self.lock_frames = min(LOCK_OBSERVATIONS, len(self.estimator.samples),
+                                           self.lock_frames+1)
+                    if self.lock_frames >= 2 and self.viewpoint_search is not None:
+                        self.viewpoint_search.defer_if_waiting(self.time)
+                if changed:
+                    self.ready_time = self.synchronized_time = 0.
+                    self.depth_gap_m = None
+                    if not self.attached:
+                        self.vacuum_on = False
+
+    def depth_gap(self, current, tool):
+        """Measure the signed pad-to-cup gap after advancing the captured depth fit."""
+        if (self.vision_source != 'depth' or not self.depth_frame_valid
+                or self.time-self.estimator.t > self.c.max_age):
+            return None
+        at_capture = self.estimator.predict(self.estimator.t)
+        correction = np.asarray(self.measurement)-at_capture['p']
+        if np.linalg.norm(correction) > .012:
+            return None
+        normal = current['rotation'][:, 2]
+        # Retain the measured centre and use the estimator only for its motion
+        # from acquisition time to control time. Never compare at mixed times.
+        pad = current['p']+correction-PAD_OFFSET*normal
+        return float((pad-tool)@normal)
 
     def control(self):
         self.plan = None; self.velocity = np.zeros(6); self.desired = None
         self.contact_guard = None
+        self.depth_gap_m = None
         if self.done:
             self.vacuum_on = False
             return
@@ -442,11 +635,22 @@ class SpatialSimulation:
             self.phase = 'HOLD'
             self.reason = '负压已确认，六轴减速保持吸附姿态'
             return
-        fresh = self.estimator.t is not None and self.time-self.estimator.t <= self.c.max_age
-        if not fresh or len(self.estimator.samples) < 6:
-            self.retreat('视觉失效，沿最后可信法向退离')
+        if not self.observation_fresh:
+            if self.target_locked:
+                self.release_lock()
+            self.lock_frames = 0
+            self.retreat('目标丢失，先沿最后可信法向退离', search=True)
             return
-        state = self.estimator.predict(self.time+.025)
+        if self.target_locked and len(self.estimator.samples) < LOCK_OBSERVATIONS:
+            # A new frame can arrive after a gap before the next control tick
+            # notices that the prior lock expired.
+            self.release_lock()
+            self.lock_after = self.estimator.samples[0][0]
+            self.lock_frames = len(self.estimator.samples)
+        command_time = self.time+CONTROL_LEAD
+        state = self.estimator.predict(command_time)
+        if not self.target_locked and not self.confirm_lock(state):
+            return
         if 2*state['sigma'] > self.c.position_tolerance:
             self.retreat('空间预测误差超限，退离并等待稳定观测')
             return
@@ -455,22 +659,25 @@ class SpatialSimulation:
         tool, tool_velocity = self.world.site('tool')
         tool_R = self.world.data.xmat[self.world.model.body('wrist').id].reshape(3, 3)
         normal = state['rotation'][:, 2]
-        contact = state['p']-.065*normal
+        contact = state['p']-PAD_OFFSET*normal
         current = self.estimator.predict(self.time)
         current_normal = current['rotation'][:, 2]
-        current_contact = current['p']-.065*current_normal
+        current_contact = current['p']-PAD_OFFSET*current_normal
         displacement = current_contact-tool
         gap = float(displacement@current_normal)
+        self.depth_gap_m = self.depth_gap(current, tool)
         tangent_error = np.linalg.norm(displacement-gap*current_normal)
-        later = self.estimator.predict(self.time+.025+.01)
-        contact_velocity = (later['p']-.065*later['rotation'][:,2]-contact)/.01
+        later = self.estimator.predict(command_time+.01)
+        contact_velocity = (later['p']-PAD_OFFSET*later['rotation'][:,2]-contact)/.01
+        if self.estimator.frequency:
+            # Compare the present cup speed to the present phase of the
+            # vibration. The lead remains useful for the future IK reference.
+            normal_rate = (normal-current_normal)/CONTROL_LEAD
+            contact_velocity = current['v']-PAD_OFFSET*normal_rate
         speed_error = np.linalg.norm(tool_velocity-contact_velocity)
         normal_speed = float(contact_velocity@current_normal)
         closing = float(tool_velocity@current_normal)-normal_speed
         alignment = float(tool_R[:, 2]@current_normal)
-        self.last_contact_normal = current_normal
-        self.retreat_position = None
-        self.returning_to_observe = False
         synchronized = (tangent_error < .018 and speed_error < .18
                         and alignment > np.cos(np.deg2rad(8)) and 2*state['sigma'] < .015)
         self.synchronized_time = self.synchronized_time+CONTROL_PERIOD if synchronized else 0.
@@ -505,32 +712,111 @@ class SpatialSimulation:
         if q is None or q_next is None:
             self.retreat('六轴 IK 未收敛，退离并等待')
             return
-        self.velocity = (q_next-q)/.01
+        velocity = (q_next-q)/.01
+        if self.aligning_from_search:
+            actual_q = self.world.data.qpos[self.world.arm_q]
+            speed_limit = np.minimum(self.c.joint_speed, SPEED_LIMITS)
+            requested_speed = np.clip(10*(q-self.world.command)+velocity, -speed_limit, speed_limit)
+            next_reference = self.world.command+requested_speed*(2*CONTROL_PERIOD)
+            if not self.viewpoint_search.clear_path(actual_q, next_reference, check_sweep=False):
+                self.release_lock()
+                self.retreat('当前视角到接近姿态受阻，退回重新观察')
+                return
+            self.aligning_from_search = np.max(np.abs(q-actual_q)) > .10 or not synchronized
+        self.velocity = velocity
         self.desired = q
-        self.plan = dict(time=self.time+.025, p=contact.tolist(), sigma=state['sigma'])
+        self.last_contact_normal = current_normal
+        self.retreat_position = None
+        self.returning_to_observe = False
+        self.plan = dict(time=command_time, p=contact.tolist(), sigma=state['sigma'])
         self.phase = 'SOFT_APPROACH' if approach_allowed else 'MATCH_SPEED'
         self.reason = '限制相对闭合速度，沿法向接近' if approach_allowed else '保留间距，匹配目标速度与法向'
         # Valve command uses vision plus robot proprioception, not target truth.
-        ready = (self.synchronized_time >= .06 and -.002 <= gap <= .008
+        depth_ready = self.vision_source != 'depth' or (
+            self.depth_gap_m is not None and VALVE_GAP_MIN <= self.depth_gap_m <= VALVE_GAP_MAX)
+        ready = (not self.aligning_from_search and self.synchronized_time >= .06
+                 and VALVE_GAP_MIN <= gap <= VALVE_GAP_MAX
+                 and depth_ready
                  and tangent_error < .014 and speed_error < .13
                  and abs(closing) < .065
                  and alignment > np.cos(np.deg2rad(8))
                  and 2*state['sigma'] < .015
                  and np.max(self.estimator.amplitude) < .008)
-        self.ready_time = self.ready_time+CONTROL_PERIOD if ready else 0.
         if not ready:
+            self.ready_time = 0.
             self.vacuum_on = False
-        elif self.ready_time >= .06:
+            if self.vision_source == 'depth' and self.synchronized_time >= .06 and gap <= VALVE_GAP_MAX:
+                if self.depth_gap_m is None:
+                    self.reason = '等待新的有效深度观测'
+                elif not depth_ready:
+                    self.reason = '深度估计法向间隙超出吸盘启动范围'
+            return
+        if self.ready_time == 0.:
+            self.ready_capture_time = self.estimator.t
+        self.ready_time += CONTROL_PERIOD
+        # A single depth observation cannot authorize the entire trigger dwell.
+        updated_during_dwell = self.vision_source != 'depth' or self.estimator.t > self.ready_capture_time
+        if self.ready_time >= .06 and updated_during_dwell:
             self.vacuum_on = True
+            if self.first_vacuum_source is None:
+                self.first_vacuum_source = self.vision_source
+                self.first_vacuum_gap_mm = 1000*(self.depth_gap_m if self.vision_source == 'depth' else gap)
             self.phase = 'VACUUM_ON'; self.reason = '抓取门限持续满足，已启动模拟吸盘'
 
-    def retreat(self, reason):
+    def confirm_lock(self, state):
+        if self.lock_frames >= LOCK_OBSERVATIONS and 2*state['sigma'] <= self.c.position_tolerance:
+            self.target_locked = True
+            self.lock_count += 1
+            if self.first_lock_time is None:
+                self.first_lock_time = self.time
+            if self.viewpoint_search is not None:
+                self.aligning_from_search = self.viewpoint_search.view_index is not None
+                self.viewpoint_search.reset()
+            return True
+        if self.retreat_position is not None and not self.returning_to_observe:
+            self.retreat('退离期间继续确认目标', search=True)
+            return False
+        if self.lock_frames >= 2:
+            if (self.retreat_position is not None and self.viewpoint_search is not None
+                    and self.viewpoint_search.phase == 'WAIT'):
+                # Keep returning to the observation pose while fresh evidence
+                # is accumulating. Do not start a new scan over that evidence.
+                self.retreat('退回观察位，同时确认目标')
+                return False
+            self.phase = 'CONFIRM_TARGET'
+            self.reason = f'确认目标，已收到 {self.lock_frames}/{LOCK_OBSERVATIONS} 帧有效观测'
+            return False
+        self.retreat('等待可靠目标观测', search=True)
+        return False
+
+    def release_lock(self):
+        self.target_locked = self.aligning_from_search = False
+        self.lock_frames = 0
+        self.lock_after = self.time
+
+    def scan_for_target(self):
+        self.desired = self.viewpoint_search.command(self.time)
+        search_phase = self.viewpoint_search.phase
+        if search_phase == 'SWEEP':
+            self.search_used = True
+            self.phase = 'SEARCH_TARGET'
+            self.reason = '调整腕部相机视角，搜索配重'
+        elif search_phase == 'LOWER':
+            self.phase = 'RETRACT'
+            self.reason = '收回至低位，准备搜索配重'
+        elif search_phase == 'EXHAUSTED':
+            self.phase = 'SEARCH_WAIT'
+            self.reason = '已检查搜索视角，等待目标进入视野'
+
+    def retreat(self, reason, *, search=False):
         self.vacuum_on = False
         self.ready_time = self.synchronized_time = 0.
         self.approach_gap = STANDOFF_GAP
         self.phase = 'WAITING'
         self.reason = reason if self.last_contact_normal is not None else '等待 XYZ 视觉观测'
         if self.last_contact_normal is None:
+            if search and self.viewpoint_search is not None:
+                self.scan_for_target()
             return
         normal = self.last_contact_normal
         position, _ = self.world.site('wrist_origin')
@@ -539,12 +825,19 @@ class SpatialSimulation:
         if not self.returning_to_observe and (position-self.retreat_position)@normal <= .006:
             self.returning_to_observe = True
         if not self.returning_to_observe:
+            self.phase = 'RETRACT'
             rotation = self.world.data.xmat[self.world.model.body('wrist').id].reshape(3, 3)
             goal = flange_command(self.retreat_position, rotation)
             self.contact_guard = (normal, 0., None)
         else:
-            self.reason = '已退离，沿低位路径返回观察位置'
             home = self.world.home_position
+            if (search and self.viewpoint_search is not None
+                    and (self.viewpoint_search.started_at is not None
+                         or np.linalg.norm(position-home) < .025)):
+                self.scan_for_target()
+                if self.viewpoint_search.phase != 'WAIT':
+                    return
+            self.reason = '已退离，沿低位路径返回观察位置'
             # Leave room for the camera above the flange during the lateral return.
             travel_height = home[2]-.075
             goal = np.r_[home, np.zeros(3)]
@@ -561,11 +854,7 @@ class SpatialSimulation:
         if self.done: return
         if self.time+1e-9 >= self.next_frame:
             self.observe(); self.next_frame += 1/self.c.fps
-        while self.pending and self.pending[0][0] <= self.time+1e-9:
-            _, t, p, cov, R = self.pending.popleft()
-            accepted = self.estimator.update(t, p, cov, R)
-            self.observations.append(dict(t_capture=t, x=p[0], y=p[1], z=p[2], accepted=accepted))
-            if accepted: self.measurement = p.tolist()
+        self.deliver_observations()
         if self.time+1e-9 >= self.next_control:
             self.control(); self.next_control = self.time+CONTROL_PERIOD
         self.world.step(self.desired, self.velocity, self.contact_guard)
@@ -614,6 +903,8 @@ class SpatialSimulation:
         self.trace.append(self.world.site('target')[0].tolist())
         self.records.append(dict(t=self.time, target_x=self.trace[-1][0], target_y=self.trace[-1][1], target_z=self.trace[-1][2],
             tracking_error_m=error, relative_speed_mps=float(np.linalg.norm(tool_v-pad_v)),
+            vision_source=self.vision_source, depth_gap_mm=self.reported_depth_gap_mm,
+            target_locked=self.target_locked and self.observation_fresh,
             vacuum_command=dict(enabled=self.vacuum_on, mode='simulation', device='external_plc', hardware_connected=False),
             vacuum_on=self.vacuum_on, pressure_kpa=self.pressure_kpa, attached=self.attached, hold_duration_s=self.hold_duration, phase=self.phase))
         if self.done:
@@ -628,10 +919,20 @@ class SpatialSimulation:
         while self.time < end-1e-9: self.step()
         return self.snapshot()
 
+    @property
+    def reported_depth_gap_mm(self):
+        if self.depth_gap_m is not None and self.depth_frame_valid and self.observation_fresh:
+            return 1000*self.depth_gap_m
+        return None
+
     def summary(self):
         return dict(config=self.c.dict(), robot_model='AUBO_i16_source_kinematics_primitive_collision',
             frames=self.frames, detections=self.detected, detection_rate=self.detected/max(1,self.frames),
             accepted=self.estimator.accepted, rejected=self.estimator.rejected,
+            observations_by_source=dict(self.observations_by_source),
+            lock_count=self.lock_count, first_lock_time_s=self.first_lock_time,
+            viewpoint_search_used=self.search_used,
+            first_vacuum_source=self.first_vacuum_source, first_vacuum_gap_mm=self.first_vacuum_gap_mm,
             forecast_rmse_mm=(1000*float(np.sqrt(np.mean([r['error_m']**2 for r in self.prediction_records])))
                               if self.prediction_records else None),
             forecast_samples=len(self.prediction_records), capture_condition_met=self.capture_time is not None,
@@ -655,6 +956,9 @@ class SpatialSimulation:
             phase=self.phase, reason=self.reason, scene_geometry=self.world.scene_geometry(),
             target=xz(target), tool=xz(tool), pad=xz(pad), wrist=xz(wrist), elbow=xz(wrist),
             target_xyz=target.tolist(), tool_xyz=tool.tolist(), measurement_xyz=self.measurement,
+            vision_source=self.vision_source, depth_gap_mm=self.reported_depth_gap_mm,
+            target_locked=self.target_locked and self.observation_fresh, lock_frames=self.lock_frames,
+            search_view=None if self.viewpoint_search is None else self.viewpoint_search.view_index,
             prediction_xyz=prediction, trace_xyz=list(self.trace),
             prediction=[xz(p) for p in prediction], trace=[xz(p) for p in self.trace],
             measurement=None if self.measurement is None else xz(self.measurement),
@@ -668,4 +972,6 @@ class SpatialSimulation:
             vacuum_on=self.vacuum_on, pressure_kpa=self.pressure_kpa, attached=self.attached, hold_duration_s=self.hold_duration,
             vibration_hz=self.estimator.frequency, vibration_amplitude_mm=(self.estimator.amplitude*1000).tolist(),
             seal_progress=min(1.,self.sealing/self.c.seal_time), capture_time=self.capture_time,
-            camera_visibility=self.camera.visibility_reason)
+            camera_visibility=self.camera.visibility_reason,
+            camera_image_source='depth' if self.camera is self.depth_camera else 'tag',
+            depth_detection_reason=None if self.depth_camera is None else self.depth_camera.detection_reason)
