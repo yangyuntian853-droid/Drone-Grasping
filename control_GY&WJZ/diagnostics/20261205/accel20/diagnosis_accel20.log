@@ -1,0 +1,287 @@
+[INFO] [launch]: All log files can be found below /home/aw/.ros/log/2026-12-05-18-11-36-245148-GYSDESKTOP-9595
+[INFO] [launch]: Default logging verbosity is set to INFO
+WARNING:root:[33;21mCannot infer URDF from `/home/aw/aubo_ws/install/aubo_moveit_config/share/aubo_moveit_config`. -- using config/aubo_i16.urdf[0m
+WARNING:root:[33;21mCannot infer SRDF from `/home/aw/aubo_ws/install/aubo_moveit_config/share/aubo_moveit_config`. -- using config/aubo_i16.srdf[0m
+WARNING:root:[33;21m"File /home/aw/aubo_ws/install/aubo_moveit_config/share/aubo_moveit_config/config/aubo_i16.urdf doesn't exist"[0m
+WARNING:root:[33;21mThe robot description will be loaded from /robot_description topic [0m
+WARNING:root:[33;21mCannot infer URDF from `/home/aw/aubo_ws/install/aubo_moveit_config/share/aubo_moveit_config`. -- using config/aubo_i16.urdf[0m
+WARNING:root:[33;21mCannot infer SRDF from `/home/aw/aubo_ws/install/aubo_moveit_config/share/aubo_moveit_config`. -- using config/aubo_i16.srdf[0m
+WARNING:root:[33;21m"File /home/aw/aubo_ws/install/aubo_moveit_config/share/aubo_moveit_config/config/aubo_i16.urdf doesn't exist"[0m
+WARNING:root:[33;21mThe robot description will be loaded from /robot_description topic [0m
+[INFO] [gazebo-1]: process started with pid [9616]
+[INFO] [parameter_bridge-2]: process started with pid [9617]
+[INFO] [robot_state_publisher-3]: process started with pid [9618]
+[INFO] [move_group-4]: process started with pid [9620]
+[robot_state_publisher-3] [INFO] [1796465496.488657606] [robot_state_publisher]: Robot initialized
+[move_group-4] [WARN] [1796465496.508847884] [rcl.logging_rosout]: Publisher already registered for node name: 'move_group'. If this is due to multiple nodes with the same name then all logs for the logger named 'move_group' will go out over the existing publisher. As soon as any node with that name is destructed it will unregister the publisher, preventing any further logs for that name from being published on the rosout topic.
+[move_group-4] [INFO] [1796465496.515894147] [move_group.move_group.moveit.ros.rdf_loader]: Loaded robot model in 0 seconds
+[move_group-4] [INFO] [1796465496.516008719] [move_group.move_group.moveit.core.robot_model]: Loading robot model 'aubo_i16'...
+[move_group-4] [INFO] [1796465496.516022831] [move_group.move_group.moveit.core.robot_model]: No root/virtual joint specified in SRDF. Assuming fixed joint
+[parameter_bridge-2] [INFO] [1796465496.517684972] [ros_gz_bridge]: Creating GZ->ROS Bridge: [/clock (gz.msgs.Clock) -> /clock (rosgraph_msgs/msg/Clock)] (Lazy 0)
+[parameter_bridge-2] [INFO] [1796465496.518712486] [ros_gz_bridge]: Creating GZ->ROS Bridge: [/grading_camera/image (gz.msgs.Image) -> /grading_camera/image (sensor_msgs/msg/Image)] (Lazy 0)
+[parameter_bridge-2] [INFO] [1796465496.520141643] [ros_gz_bridge]: Creating GZ->ROS Bridge: [/grading_camera/depth_image (gz.msgs.Image) -> /grading_camera/depth_image (sensor_msgs/msg/Image)] (Lazy 0)
+[parameter_bridge-2] [INFO] [1796465496.520293280] [ros_gz_bridge]: Creating GZ->ROS Bridge: [/grading_camera/camera_info (gz.msgs.CameraInfo) -> /grading_camera/camera_info (sensor_msgs/msg/CameraInfo)] (Lazy 0)
+[move_group-4] [INFO] [1796465496.521614761] [trac_ik_kinematics_plugin.trac_ik_kinematics_plugin]: IK Using joint shoulder_Link -6.28319 6.28319
+[move_group-4] [INFO] [1796465496.521635382] [trac_ik_kinematics_plugin.trac_ik_kinematics_plugin]: IK Using joint upperArm_Link -6.28319 6.28319
+[move_group-4] [INFO] [1796465496.521638953] [trac_ik_kinematics_plugin.trac_ik_kinematics_plugin]: IK Using joint foreArm_Link -6.28319 6.28319
+[move_group-4] [INFO] [1796465496.521642211] [trac_ik_kinematics_plugin.trac_ik_kinematics_plugin]: IK Using joint wrist1_Link -6.28319 6.28319
+[move_group-4] [INFO] [1796465496.521645342] [trac_ik_kinematics_plugin.trac_ik_kinematics_plugin]: IK Using joint wrist2_Link -6.28319 6.28319
+[move_group-4] [INFO] [1796465496.521648247] [trac_ik_kinematics_plugin.trac_ik_kinematics_plugin]: IK Using joint wrist3_Link -6.28319 6.28319
+[move_group-4] [INFO] [1796465496.521650513] [trac_ik_kinematics_plugin.trac_ik_kinematics_plugin]: Using solve type Distance
+[move_group-4] [INFO] [1796465496.547713959] [move_group.move_group.moveit.ros.planning_scene_monitor]: Publishing maintained planning scene on 'monitored_planning_scene'
+[move_group-4] [INFO] [1796465496.547909271] [move_group.move_group.moveit.ros.moveit_cpp]: Listening to 'joint_states' for joint states
+[move_group-4] [INFO] [1796465496.548485078] [move_group.move_group.moveit.ros.current_state_monitor]: Listening to joint states on topic 'joint_states'
+[move_group-4] [INFO] [1796465496.548770734] [move_group.move_group.moveit.ros.planning_scene_monitor]: Listening to '/attached_collision_object' for attached collision objects
+[move_group-4] [INFO] [1796465496.548783967] [move_group.move_group.moveit.ros.planning_scene_monitor]: Stopping existing planning scene publisher.
+[move_group-4] [INFO] [1796465496.548943184] [move_group.move_group.moveit.ros.planning_scene_monitor]: Stopped publishing maintained planning scene.
+[move_group-4] [INFO] [1796465496.549193330] [move_group.move_group.moveit.ros.planning_scene_monitor]: Publishing maintained planning scene on 'monitored_planning_scene'
+[move_group-4] [INFO] [1796465496.549239032] [move_group.move_group.moveit.ros.planning_scene_monitor]: Starting planning scene monitor
+[move_group-4] [INFO] [1796465496.549395790] [move_group.move_group.moveit.ros.planning_scene_monitor]: Listening to '/planning_scene'
+[move_group-4] [INFO] [1796465496.549401413] [move_group.move_group.moveit.ros.planning_scene_monitor]: Starting world geometry update monitor for collision objects, attached objects, octomap updates.
+[move_group-4] [INFO] [1796465496.549972415] [move_group.move_group.moveit.ros.planning_scene_monitor]: Listening to 'collision_object'
+[move_group-4] [INFO] [1796465496.550228439] [move_group.move_group.moveit.ros.planning_scene_monitor]: Listening to 'planning_scene_world' for planning scene world geometry
+[move_group-4] [WARN] [1796465496.550341202] [move_group.move_group.moveit.ros.occupancy_map_monitor]: Resolution not specified for Octomap. Assuming resolution = 0.1 instead
+[move_group-4] [ERROR] [1796465496.550351036] [move_group.move_group.moveit.ros.occupancy_map_monitor]: No 3D sensor plugin(s) defined for octomap updates
+[move_group-4] [INFO] [1796465496.558518330] [move_group.move_group.moveit.ros.planning_pipeline]: Successfully loaded planner 'OMPL'
+[move_group-4] [INFO] [1796465496.558955024] [move_group]: Try loading adapter 'default_planning_request_adapters/ResolveConstraintFrames'
+[move_group-4] [INFO] [1796465496.559448782] [move_group]: Loaded adapter 'default_planning_request_adapters/ResolveConstraintFrames'
+[move_group-4] [INFO] [1796465496.559459051] [move_group]: Try loading adapter 'default_planning_request_adapters/ValidateWorkspaceBounds'
+[move_group-4] [INFO] [1796465496.559575110] [move_group]: Loaded adapter 'default_planning_request_adapters/ValidateWorkspaceBounds'
+[move_group-4] [INFO] [1796465496.559578981] [move_group]: Try loading adapter 'default_planning_request_adapters/CheckStartStateBounds'
+[move_group-4] [INFO] [1796465496.559589694] [move_group]: Loaded adapter 'default_planning_request_adapters/CheckStartStateBounds'
+[move_group-4] [INFO] [1796465496.559591353] [move_group]: Try loading adapter 'default_planning_request_adapters/CheckStartStateCollision'
+[move_group-4] [INFO] [1796465496.559595661] [move_group]: Loaded adapter 'default_planning_request_adapters/CheckStartStateCollision'
+[move_group-4] [INFO] [1796465496.559912870] [move_group]: Try loading adapter 'default_planning_response_adapters/AddTimeOptimalParameterization'
+[move_group-4] [INFO] [1796465496.560801519] [move_group]: Loaded adapter 'default_planning_response_adapters/AddTimeOptimalParameterization'
+[move_group-4] [INFO] [1796465496.560808266] [move_group]: Try loading adapter 'default_planning_response_adapters/ValidateSolution'
+[move_group-4] [INFO] [1796465496.563517341] [move_group]: Loaded adapter 'default_planning_response_adapters/ValidateSolution'
+[move_group-4] [INFO] [1796465496.563543517] [move_group]: Try loading adapter 'default_planning_response_adapters/DisplayMotionPath'
+[move_group-4] [INFO] [1796465496.564075812] [move_group]: Loaded adapter 'default_planning_response_adapters/DisplayMotionPath'
+[move_group-4] [WARN] [1796465496.565089633] [rcl.logging_rosout]: Publisher already registered for node name: 'move_group'. If this is due to multiple nodes with the same name then all logs for the logger named 'move_group' will go out over the existing publisher. As soon as any node with that name is destructed it will unregister the publisher, preventing any further logs for that name from being published on the rosout topic.
+[move_group-4] [INFO] [1796465496.585043908] [move_group.move_group.moveit.plugins.simple_controller_manager]: Added FollowJointTrajectory controller for joint_trajectory_controller
+[move_group-4] [INFO] [1796465496.585241267] [move_group.move_group.moveit.plugins.simple_controller_manager]: Returned 1 controllers in list
+[move_group-4] [INFO] [1796465496.585263128] [move_group.move_group.moveit.plugins.simple_controller_manager]: Returned 1 controllers in list
+[move_group-4] [INFO] [1796465496.585730887] [move_group.move_group.moveit.ros.trajectory_execution_manager]: Trajectory execution is managing controllers
+[move_group-4] [INFO] [1796465496.585750855] [move_group]: MoveGroup debug mode is ON
+[move_group-4] [INFO] [1796465496.595727035] [move_group.move_group.moveit.ros.move_group.executable]: 
+[move_group-4] 
+[move_group-4] ********************************************************
+[move_group-4] * MoveGroup using: 
+[move_group-4] *     - apply_planning_scene_service
+[move_group-4] *     - clear_octomap_service
+[move_group-4] *     - get_group_urdf
+[move_group-4] *     - load_geometry_from_file
+[move_group-4] *     - CartesianPathService
+[move_group-4] *     - execute_trajectory_action
+[move_group-4] *     - get_planning_scene_service
+[move_group-4] *     - kinematics_service
+[move_group-4] *     - move_action
+[move_group-4] *     - motion_plan_service
+[move_group-4] *     - query_planners_service
+[move_group-4] *     - state_validation_service
+[move_group-4] *     - save_geometry_to_file
+[move_group-4] ********************************************************
+[move_group-4] 
+[move_group-4] [INFO] [1796465496.595782178] [move_group.move_group.moveit.ros.move_group.context]: MoveGroup context using pipeline ompl
+[move_group-4] [INFO] [1796465496.595790927] [move_group.move_group.moveit.ros.move_group.context]: MoveGroup context initialization complete
+[move_group-4] [96mLoading 'move_group/ApplyPlanningSceneService'...[0m
+[move_group-4] [96mLoading 'move_group/ClearOctomapService'...[0m
+[move_group-4] [96mLoading 'move_group/GetUrdfService'...[0m
+[move_group-4] [96mLoading 'move_group/LoadGeometryFromFileService'...[0m
+[move_group-4] [96mLoading 'move_group/MoveGroupCartesianPathService'...[0m
+[move_group-4] [96mLoading 'move_group/MoveGroupExecuteTrajectoryAction'...[0m
+[move_group-4] [96mLoading 'move_group/MoveGroupGetPlanningSceneService'...[0m
+[move_group-4] [96mLoading 'move_group/MoveGroupKinematicsService'...[0m
+[move_group-4] [96mLoading 'move_group/MoveGroupMoveAction'...[0m
+[move_group-4] [96mLoading 'move_group/MoveGroupPlanService'...[0m
+[move_group-4] [96mLoading 'move_group/MoveGroupQueryPlannersService'...[0m
+[move_group-4] [96mLoading 'move_group/MoveGroupStateValidationService'...[0m
+[move_group-4] [96mLoading 'move_group/SaveGeometryToFileService'...[0m
+[move_group-4] 
+[move_group-4] [92mYou can start planning now![0m
+[move_group-4] 
+[INFO] [create-5]: process started with pid [9838]
+[INFO] [create-6]: process started with pid [9839]
+[create-6] [INFO] [1796465499.703569313] [spawn_swing_target]: Entity creation successful.
+[create-5] [INFO] [1796465499.803719171] [spawn_aubo_i16]: Entity creation successful.
+[INFO] [create-6]: process has finished cleanly [pid 9839]
+[INFO] [create-5]: process has finished cleanly [pid 9838]
+[gazebo-1] [INFO] [1796465499.926738992] [gz_ros_control]: [gz_ros2_control] Fixed joint ['world_joint'] (Entity='40') is skipped.
+[gazebo-1] [INFO] [1796465499.927150195] [gz_ros_control]: Loading controller_manager
+[gazebo-1] [INFO] [1796465499.934108217] [controller_manager]: Using ROS clock for triggering controller manager cycles.
+[gazebo-1] [WARN] [1796465499.934136102] [controller_manager]: The resource manager is not yet initialized, will wait for the robot description to initialize it..
+[gazebo-1] [INFO] [1796465499.938162808] [controller_manager]: Subscribing to '/robot_description' topic for robot description.
+[gazebo-1] [WARN] [1796465499.938209325] [gz_ros_control]: Waiting RM to load and initialize hardware...
+[gazebo-1] [INFO] [1796465500.112019642] [controller_manager]: Received robot description from topic.
+[gazebo-1] [INFO] [1796465500.112085764] [controller_manager]: Enforcing command limits is disabled. Command limits from URDF will be ignored.
+[gazebo-1] [INFO] [1796465500.114649902] [gz_ros_control]: The position_proportional_gain has been set to: 0.1
+[gazebo-1] [INFO] [1796465500.114717783] [gz_ros_control]: Loading joint: shoulder_joint
+[gazebo-1] [INFO] [1796465500.114722576] [gz_ros_control]: 	State:
+[gazebo-1] [INFO] [1796465500.114725534] [gz_ros_control]: 		 position
+[gazebo-1] [INFO] [1796465500.114728155] [gz_ros_control]: 		 velocity
+[gazebo-1] [INFO] [1796465500.114733883] [gz_ros_control]: 		 effort
+[gazebo-1] [INFO] [1796465500.114735835] [gz_ros_control]: 	Command:
+[gazebo-1] [INFO] [1796465500.114737573] [gz_ros_control]: 		 position
+[gazebo-1] [INFO] [1796465500.114758615] [gz_ros_control]: Loading joint: upperArm_joint
+[gazebo-1] [INFO] [1796465500.114760369] [gz_ros_control]: 	State:
+[gazebo-1] [INFO] [1796465500.114761810] [gz_ros_control]: 		 position
+[gazebo-1] [INFO] [1796465500.114763282] [gz_ros_control]: 		 velocity
+[gazebo-1] [INFO] [1796465500.114765211] [gz_ros_control]: 		 effort
+[gazebo-1] [INFO] [1796465500.114766611] [gz_ros_control]: 	Command:
+[gazebo-1] [INFO] [1796465500.114767900] [gz_ros_control]: 		 position
+[gazebo-1] [INFO] [1796465500.114784487] [gz_ros_control]: Loading joint: foreArm_joint
+[gazebo-1] [INFO] [1796465500.114786235] [gz_ros_control]: 	State:
+[gazebo-1] [INFO] [1796465500.114787532] [gz_ros_control]: 		 position
+[gazebo-1] [INFO] [1796465500.114788888] [gz_ros_control]: 		 velocity
+[gazebo-1] [INFO] [1796465500.114790295] [gz_ros_control]: 		 effort
+[gazebo-1] [INFO] [1796465500.114792109] [gz_ros_control]: 	Command:
+[gazebo-1] [INFO] [1796465500.114793388] [gz_ros_control]: 		 position
+[gazebo-1] [INFO] [1796465500.114808100] [gz_ros_control]: Loading joint: wrist1_joint
+[gazebo-1] [INFO] [1796465500.114810008] [gz_ros_control]: 	State:
+[gazebo-1] [INFO] [1796465500.114811342] [gz_ros_control]: 		 position
+[gazebo-1] [INFO] [1796465500.114812668] [gz_ros_control]: 		 velocity
+[gazebo-1] [INFO] [1796465500.114813933] [gz_ros_control]: 		 effort
+[gazebo-1] [INFO] [1796465500.114815189] [gz_ros_control]: 	Command:
+[gazebo-1] [INFO] [1796465500.114816401] [gz_ros_control]: 		 position
+[gazebo-1] [INFO] [1796465500.114828388] [gz_ros_control]: Loading joint: wrist2_joint
+[gazebo-1] [INFO] [1796465500.114829909] [gz_ros_control]: 	State:
+[gazebo-1] [INFO] [1796465500.114831379] [gz_ros_control]: 		 position
+[gazebo-1] [INFO] [1796465500.114832625] [gz_ros_control]: 		 velocity
+[gazebo-1] [INFO] [1796465500.114833859] [gz_ros_control]: 		 effort
+[gazebo-1] [INFO] [1796465500.114835111] [gz_ros_control]: 	Command:
+[gazebo-1] [INFO] [1796465500.114836329] [gz_ros_control]: 		 position
+[gazebo-1] [INFO] [1796465500.114849514] [gz_ros_control]: Loading joint: wrist3_joint
+[gazebo-1] [INFO] [1796465500.114851201] [gz_ros_control]: 	State:
+[gazebo-1] [INFO] [1796465500.114852611] [gz_ros_control]: 		 position
+[gazebo-1] [INFO] [1796465500.114854362] [gz_ros_control]: 		 velocity
+[gazebo-1] [INFO] [1796465500.114856819] [gz_ros_control]: 		 effort
+[gazebo-1] [INFO] [1796465500.114858275] [gz_ros_control]: 	Command:
+[gazebo-1] [INFO] [1796465500.114859576] [gz_ros_control]: 		 position
+[gazebo-1] [INFO] [1796465500.114937372] [controller_manager]: Initialize hardware 'GazeboSimSystem' 
+[gazebo-1] [WARN] [1796465500.114946245] [controller_manager.hardware_component.system.GazeboSimSystem]: Executor is not available during hardware component initialization for 'GazeboSimSystem'. Skipping node creation!
+[gazebo-1] [INFO] [1796465500.114985868] [controller_manager]: Successful initialization of hardware 'GazeboSimSystem'
+[gazebo-1] [INFO] [1796465500.115124743] [controller_manager]: Activating component 'GazeboSimSystem'.
+[gazebo-1] [INFO] [1796465500.115134445] [resource_manager]: 'configure' hardware 'GazeboSimSystem' 
+[gazebo-1] [INFO] [1796465500.115155628] [gz_ros_control]: System Successfully configured!
+[gazebo-1] [INFO] [1796465500.115159720] [resource_manager]: Successful 'configure' of hardware 'GazeboSimSystem'
+[gazebo-1] [INFO] [1796465500.115165537] [resource_manager]: 'activate' hardware 'GazeboSimSystem' 
+[gazebo-1] [INFO] [1796465500.115175027] [resource_manager]: Successful 'activate' of hardware 'GazeboSimSystem'
+[gazebo-1] [WARN] [1796465500.115232343] [controller_manager]: Component 'GazeboSimSystem' does not have read or write statistics initialized, skipping registration.
+[gazebo-1] [INFO] [1796465500.115236299] [controller_manager]: Resource Manager has been successfully initialized. Starting Controller Manager services...
+[INFO] [spawner-7]: process started with pid [9920]
+[spawner-7] [INFO] [1796465501.707153714] [spawner_joint_trajectory_controller]: waiting for service /controller_manager/list_controllers to become available...
+[gazebo-1] [WARN] [1796465501.948440040] [gz_ros_control]:  Desired controller update period (0.01 s) is slower than the gazebo simulation period (0.004 s).
+[gazebo-1] [INFO] [1796465502.459069057] [controller_manager]: Loading controller : 'joint_trajectory_controller' of type 'joint_trajectory_controller/JointTrajectoryController'
+[gazebo-1] [INFO] [1796465502.459172628] [controller_manager]: Loading controller 'joint_trajectory_controller'
+[gazebo-1] [INFO] [1796465502.463269189] [controller_manager]: Controller 'joint_trajectory_controller' node arguments: --ros-args --params-file /home/aw/aubo_ws/install/aubo_description/share/aubo_description/config/aubo_controllers.yaml -p use_sim_time:=true --param use_sim_time:=true 
+[spawner-7] [INFO] [1796465502.477600717] [spawner_joint_trajectory_controller]: Loaded joint_trajectory_controller
+[gazebo-1] [INFO] [1796465502.478396200] [controller_manager]: Configuring controller: 'joint_trajectory_controller'
+[gazebo-1] [INFO] [1796465502.478732279] [joint_trajectory_controller]: No specific joint names are used for command interfaces. Using 'joints' parameter.
+[gazebo-1] [INFO] [1796465502.478756596] [joint_trajectory_controller]: Command interfaces are [position] and state interfaces are [position velocity].
+[gazebo-1] [INFO] [1796465502.478775493] [joint_trajectory_controller]: Using 'splines' interpolation method.
+[gazebo-1] [INFO] [1796465502.485029997] [joint_trajectory_controller]: Action status changes will be monitored at 20.00 Hz.
+[gazebo-1] [INFO] [1796465502.488339735] [joint_trajectory_controller]: Setting initial scaling factor to 1.000000
+[gazebo-1] [INFO] [1796465502.488354069] [joint_trajectory_controller]: No scaling interface set. This controller will not read speed scaling from the hardware.
+[gazebo-1] [INFO] [1796465502.525739518] [controller_manager]: Activating controllers: [ joint_trajectory_controller ]
+[gazebo-1] [INFO] [1796465502.572743203] [controller_manager]: Successfully switched controllers!
+[spawner-7] [INFO] [1796465502.621419036] [spawner_joint_trajectory_controller]: Configured and activated joint_trajectory_controller
+[gazebo-1] [INFO] [1796465502.622395486] [controller_manager]: Loading controller : 'joint_state_broadcaster' of type 'joint_state_broadcaster/JointStateBroadcaster'
+[gazebo-1] [INFO] [1796465502.622460926] [controller_manager]: Loading controller 'joint_state_broadcaster'
+[gazebo-1] [INFO] [1796465502.624308282] [controller_manager]: Controller 'joint_state_broadcaster' node arguments: --ros-args --params-file /home/aw/aubo_ws/install/aubo_description/share/aubo_description/config/aubo_controllers.yaml -p use_sim_time:=true --param use_sim_time:=true 
+[spawner-7] [INFO] [1796465502.669722625] [spawner_joint_trajectory_controller]: Loaded joint_state_broadcaster
+[gazebo-1] [INFO] [1796465502.669982168] [controller_manager]: Configuring controller: 'joint_state_broadcaster'
+[gazebo-1] [INFO] [1796465502.670047508] [joint_state_broadcaster]: 'joints' or 'interfaces' parameter is empty. All available state interfaces will be published
+[gazebo-1] [INFO] [1796465502.717330881] [controller_manager]: Activating controllers: [ joint_state_broadcaster ]
+[gazebo-1] [INFO] [1796465502.764382761] [controller_manager]: Successfully switched controllers!
+[spawner-7] [INFO] [1796465502.813815413] [spawner_joint_trajectory_controller]: Configured and activated joint_state_broadcaster
+[INFO] [spawner-7]: process has finished cleanly [pid 9920]
+[INFO] [rgbd_target_node-8]: process started with pid [9944]
+[rgbd_target_node-8] [INFO] [1796465509.306372701] [rgbd_target]: RGB-D center=(0.643, 0.001, 0.503) inliers=417 rms=0.0003
+[INFO] [grading_track_node-9]: process started with pid [9983]
+[grading_track_node-9] [INFO] [1796465510.508440163] [grading_track]: RGB-D + capture-time KF + double-threshold control ready
+[grading_track_node-9] [INFO] [1796465511.441873821] [grading_track]: [STATE] OBSERVE -> APPROACH d=879.0mm 2sigma=19.0mm age=0.112s
+[grading_track_node-9] [INFO] [1796465511.442056882] [grading_track]: [PHASE] APPROACH gap=0.0mm tangent=0.0mm speed_error=0.000m/s
+[rgbd_target_node-8] [INFO] [1796465517.335140519] [rgbd_target]: RGB-D center=(0.591, 0.001, 0.501) inliers=440 rms=0.0002
+[rgbd_target_node-8] [INFO] [1796465525.382777718] [rgbd_target]: RGB-D center=(0.532, 0.001, 0.505) inliers=543 rms=0.0002
+[grading_track_node-9] [INFO] [1796465526.325217992] [grading_track]: [STATE] APPROACH -> FOLLOW d=97.7mm 2sigma=17.3mm age=0.104s
+[grading_track_node-9] [INFO] [1796465526.325360407] [grading_track]: [PHASE] MATCH_SPEED gap=94.7mm tangent=25.0mm speed_error=0.137m/s
+[grading_track_node-9] [INFO] [1796465527.758566821] [grading_track]: [PHASE] VELOCITY_SYNCHRONIZED gap=87.6mm tangent=16.2mm speed_error=0.039m/s
+[grading_track_node-9] [INFO] [1796465528.408696390] [grading_track]: [PHASE] MATCH_SPEED gap=85.0mm tangent=9.0mm speed_error=0.053m/s
+[grading_track_node-9] [INFO] [1796465529.441991190] [grading_track]: [PHASE] VELOCITY_SYNCHRONIZED gap=82.7mm tangent=28.6mm speed_error=0.014m/s
+[grading_track_node-9] [INFO] [1796465530.241948342] [grading_track]: [PHASE] MATCH_SPEED gap=81.7mm tangent=53.1mm speed_error=0.075m/s
+[rgbd_target_node-8] [INFO] [1796465533.447415366] [rgbd_target]: RGB-D center=(0.582, -0.003, 0.502) inliers=285 rms=0.0008
+[rgbd_target_node-8] [INFO] [1796465541.499050719] [rgbd_target]: RGB-D center=(0.641, 0.001, 0.502) inliers=390 rms=0.0004
+[grading_track_node-9] [INFO] [1796465543.125326866] [grading_track]: [PHASE] VELOCITY_SYNCHRONIZED gap=77.7mm tangent=43.3mm speed_error=0.006m/s
+[grading_track_node-9] [INFO] [1796465543.292120761] [grading_track]: [PHASE] MATCH_SPEED gap=77.8mm tangent=43.5mm speed_error=0.057m/s
+[rgbd_target_node-8] [INFO] [1796465549.540847426] [rgbd_target]: RGB-D center=(0.598, 0.001, 0.501) inliers=418 rms=0.0000
+[rgbd_target_node-8] [INFO] [1796465557.591940229] [rgbd_target]: RGB-D center=(0.531, 0.001, 0.505) inliers=517 rms=0.0002
+[rgbd_target_node-8] [INFO] [1796465565.663870071] [rgbd_target]: RGB-D center=(0.575, -0.002, 0.503) inliers=249 rms=0.0001
+[grading_track_node-9] [INFO] [1796465568.858632684] [grading_track]: [PHASE] VELOCITY_SYNCHRONIZED gap=77.6mm tangent=36.2mm speed_error=0.009m/s
+[grading_track_node-9] [INFO] [1796465569.175324008] [grading_track]: [PHASE] MATCH_SPEED gap=77.6mm tangent=39.9mm speed_error=0.054m/s
+[grading_track_node-9] [INFO] [1796465572.791897503] [grading_track]: [STATE] FOLLOW -> APPROACH d=94.8mm 2sigma=58.2mm age=0.236s
+[grading_track_node-9] [INFO] [1796465572.792164302] [grading_track]: [PHASE] APPROACH gap=74.1mm tangent=54.3mm speed_error=0.076m/s
+[grading_track_node-9] [INFO] [1796465572.875226840] [grading_track]: [STATE] APPROACH -> OBSERVE d=95.3mm 2sigma=66.8mm age=0.256s
+[grading_track_node-9] [INFO] [1796465572.875352111] [grading_track]: [PHASE] OBSERVE gap=74.1mm tangent=54.3mm speed_error=0.076m/s
+[rgbd_target_node-8] [INFO] [1796465575.170580752] [rgbd_target]: RGB-D center=(0.614, 0.001, 0.502) inliers=204 rms=0.0000
+[grading_track_node-9] [INFO] [1796465576.225235580] [grading_track]: [STATE] OBSERVE -> APPROACH d=72.4mm 2sigma=17.3mm age=0.104s
+[grading_track_node-9] [INFO] [1796465576.225442856] [grading_track]: [PHASE] APPROACH gap=74.1mm tangent=54.3mm speed_error=0.076m/s
+[grading_track_node-9] [INFO] [1796465576.541852403] [grading_track]: [STATE] APPROACH -> FOLLOW d=92.9mm 2sigma=22.2mm age=0.120s
+[grading_track_node-9] [INFO] [1796465576.541958297] [grading_track]: [PHASE] MATCH_SPEED gap=83.3mm tangent=31.5mm speed_error=0.294m/s
+[grading_track_node-9] [INFO] [1796465578.941841793] [grading_track]: [STATE] FOLLOW -> APPROACH d=86.6mm 2sigma=53.2mm age=0.224s
+[grading_track_node-9] [INFO] [1796465578.941995628] [grading_track]: [PHASE] APPROACH gap=74.7mm tangent=42.4mm speed_error=0.064m/s
+[grading_track_node-9] [INFO] [1796465579.108535858] [grading_track]: [STATE] APPROACH -> OBSERVE d=88.0mm 2sigma=70.3mm age=0.264s
+[grading_track_node-9] [INFO] [1796465579.108650054] [grading_track]: [PHASE] OBSERVE gap=74.7mm tangent=42.4mm speed_error=0.064m/s
+[rgbd_target_node-8] [INFO] [1796465583.217532172] [rgbd_target]: RGB-D center=(0.532, 0.001, 0.505) inliers=420 rms=0.0004
+[grading_track_node-9] [INFO] [1796465583.275218436] [grading_track]: [STATE] OBSERVE -> APPROACH d=80.8mm 2sigma=19.8mm age=0.116s
+[grading_track_node-9] [INFO] [1796465583.275397909] [grading_track]: [PHASE] APPROACH gap=74.7mm tangent=42.4mm speed_error=0.064m/s
+[grading_track_node-9] [INFO] [1796465583.591893564] [grading_track]: [STATE] APPROACH -> FOLLOW d=88.2mm 2sigma=24.2mm age=0.128s
+[grading_track_node-9] [INFO] [1796465583.592022095] [grading_track]: [PHASE] MATCH_SPEED gap=77.1mm tangent=36.0mm speed_error=0.241m/s
+[rgbd_target_node-8] [INFO] [1796465591.264639203] [rgbd_target]: RGB-D center=(0.561, -0.001, 0.502) inliers=246 rms=0.0002
+[grading_track_node-9] [INFO] [1796465591.508704689] [grading_track]: Finished: accepted=553 rejected=2; CSV flushed
+[rgbd_target_node-8] [INFO] [1796465601.701748981] [rgbd_target]: RGB-D center=(0.579, -0.003, 0.502) inliers=184 rms=0.0000
+[WARNING] [launch]: user interrupted with ctrl-c (SIGINT)
+[INFO] [grading_track_node-9]: sending signal 'SIGINT' to process[grading_track_node-9]
+[INFO] [rgbd_target_node-8]: sending signal 'SIGINT' to process[rgbd_target_node-8]
+[INFO] [move_group-4]: sending signal 'SIGINT' to process[move_group-4]
+[INFO] [robot_state_publisher-3]: sending signal 'SIGINT' to process[robot_state_publisher-3]
+[INFO] [parameter_bridge-2]: sending signal 'SIGINT' to process[parameter_bridge-2]
+[INFO] [gazebo-1]: sending signal 'SIGINT' to process[gazebo-1]
+[rgbd_target_node-8] [INFO] [1796465606.085945369] [rclcpp]: signal_handler(SIGINT/SIGTERM)
+[grading_track_node-9] [INFO] [1796465606.085946747] [rclcpp]: signal_handler(SIGINT/SIGTERM)
+[robot_state_publisher-3] [INFO] [1796465606.085980940] [rclcpp]: signal_handler(SIGINT/SIGTERM)
+[parameter_bridge-2] [INFO] [1796465606.086261324] [rclcpp]: signal_handler(SIGINT/SIGTERM)
+[move_group-4] [INFO] [1796465606.086295522] [rclcpp]: signal_handler(SIGINT/SIGTERM)
+[grading_track_node-9] [INFO] [1796465606.088032088] [rclcpp]: signal_handler(SIGINT/SIGTERM)
+[rgbd_target_node-8] [INFO] [1796465606.088803030] [rclcpp]: signal_handler(SIGINT/SIGTERM)
+[robot_state_publisher-3] [INFO] [1796465606.089094039] [rclcpp]: signal_handler(SIGINT/SIGTERM)
+[parameter_bridge-2] [INFO] [1796465606.089436548] [rclcpp]: signal_handler(SIGINT/SIGTERM)
+[move_group-4] [INFO] [1796465606.090325720] [rclcpp]: signal_handler(SIGINT/SIGTERM)
+[move_group-4] [INFO] [1796465606.097994923] [move_group.move_group.moveit.ros.moveit_cpp]: Deleting MoveItCpp
+[move_group-4] Stack trace (most recent call last):
+[move_group-4] #15   Object "/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2", at 0xffffffffffffffff, in 
+[move_group-4] #14   Object "/opt/ros/jazzy/lib/moveit_ros_move_group/move_group", at 0x5d2e89bbda14, in _start
+[move_group-4] #13   Object "/usr/lib/x86_64-linux-gnu/libc.so.6", at 0x78ed6822a28a, in __libc_start_main
+[move_group-4] #12   Object "/usr/lib/x86_64-linux-gnu/libc.so.6", at 0x78ed6822a1c9, in 
+[move_group-4] #11   Object "/opt/ros/jazzy/lib/moveit_ros_move_group/move_group", at 0x5d2e89bbc509, in main
+[move_group-4] #10   Object "/opt/ros/jazzy/lib/moveit_ros_move_group/move_group", at 0x5d2e89bbf129, in 
+[move_group-4] #9    Object "/opt/ros/jazzy/lib/libmoveit_cpp.so.2.12.4", at 0x78ed68f0aad0, in moveit_cpp::MoveItCpp::~MoveItCpp()
+[move_group-4] #8    Object "/opt/ros/jazzy/lib/libmoveit_cpp.so.2.12.4", at 0x78ed68f0a989, in 
+[move_group-4] #7    Object "/opt/ros/jazzy/lib/libmoveit_trajectory_execution_manager.so.2.12.4", at 0x78ed6846642a, in trajectory_execution_manager::TrajectoryExecutionManager::~TrajectoryExecutionManager()
+[move_group-4] #6    Object "/opt/ros/jazzy/lib/libmoveit_trajectory_execution_manager.so.2.12.4", at 0x78ed68478575, in 
+[move_group-4] #5    Object "/opt/ros/jazzy/lib/librclcpp.so", at 0x78ed68b55cb4, in rclcpp::Node::~Node()
+[move_group-4] #4    Object "/opt/ros/jazzy/lib/librclcpp.so", at 0x78ed68affa35, in 
+[move_group-4] #3    Object "/opt/ros/jazzy/lib/librclcpp.so", at 0x78ed68b54580, in 
+[move_group-4] #2    Object "/opt/ros/jazzy/lib/librclcpp.so", at 0x78ed68b544c3, in rclcpp::node_interfaces::NodeBase::~NodeBase()
+[move_group-4] #1    Object "/opt/ros/jazzy/lib/librclcpp.so", at 0x78ed68affaf9, in 
+[move_group-4] #0    Object "/opt/ros/jazzy/lib/librclcpp.so", at 0x78ed68b03ba9, in rclcpp::CallbackGroup::~CallbackGroup()
+[move_group-4] Segmentation fault (Address not mapped to object [0x78ed1f1fbda0])
+[gazebo-1] [INFO] [1796465606.129741865] [controller_manager.pal_statistics]: Async messages lost 0
+[gazebo-1] [INFO] [1796465606.129802509] [controller_manager.pal_statistics]: publish_async_failures_ 0
+[gazebo-1] [INFO] [1796465606.131102044] [controller_manager.pal_statistics]: Async messages lost 0
+[gazebo-1] [INFO] [1796465606.131121549] [controller_manager.pal_statistics]: publish_async_failures_ 0
+[INFO] [grading_track_node-9]: process has finished cleanly [pid 9983]
+[INFO] [robot_state_publisher-3]: process has finished cleanly [pid 9618]
+[INFO] [parameter_bridge-2]: process has finished cleanly [pid 9617]
+[INFO] [rgbd_target_node-8]: process has finished cleanly [pid 9944]
+[ERROR] [gazebo-1]: process has died [pid 9616, exit code -2, cmd 'ruby /opt/ros/jazzy/opt/gz_tools_vendor/bin/gz sim /home/aw/aubo_ws/install/aubo_track_demo/share/aubo_track_demo/models/grading_rgbd.sdf -r -s --headless-rendering --force-version 8'].
+[ERROR] [move_group-4]: process has died [pid 9620, exit code -11, cmd '/opt/ros/jazzy/lib/moveit_ros_move_group/move_group --ros-args -r __node:=move_group --params-file /tmp/launch_params_3amyrpl1'].

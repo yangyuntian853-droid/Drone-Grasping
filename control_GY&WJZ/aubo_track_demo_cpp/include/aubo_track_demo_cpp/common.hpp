@@ -24,8 +24,9 @@ inline const std::vector<std::string> kJointNames = {
     "shoulder_joint", "upperArm_joint", "foreArm_joint",
     "wrist1_joint", "wrist2_joint", "wrist3_joint"};
 
-// 官方速度/加速度限值（rad/s, rad/s^2），用于按关节能力算最短运动时间。
-inline const std::array<double, 6> kVmax = {3.107, 3.107, 4.660, 3.107, 3.107, 3.107};
+// 新版官方速度限值；10 rad/s² 加速度仅为仿真设定，并非官方硬件最大值。
+// 速度/仿真加速度（rad/s, rad/s^2），用于按关节能力算最短运动时间。
+inline const std::array<double, 6> kVmax = {3.106686069, 3.106686069, 4.660029103, 4.136430327, 4.136430327, 4.136430327};
 inline const std::array<double, 6> kAmax = {10.0, 10.0, 10.0, 10.0, 10.0, 10.0};
 
 inline builtin_interfaces::msg::Duration makeDuration(double seconds)

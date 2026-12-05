@@ -20,3 +20,13 @@ __pycache__/
 
 # 本地环境
 .venv/
+
+# Native real-controller build outputs and local credentials/configuration
+*.exe
+*.dll
+*.lib
+*.obj
+*.pdb
+*.ilk
+aubo_real_control/controller.conf
+aubo_real_control/aubo_control.csv

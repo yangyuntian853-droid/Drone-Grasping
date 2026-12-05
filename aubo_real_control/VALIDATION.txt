@@ -1,0 +1,12 @@
+2026-12-05: repository-copy validation
+g++ 14.2 C++17 offline core:
+PASS packet validation
+PASS TCP axis
+PASS double threshold hysteresis
+PASS moving synchronization dwell
+PASS proximity alone is not synchronization
+PASS joint speed and acceleration bounds
+6 offline tests passed; no SDK connection or motion performed
+SDK 0.17.1 headers: -Wall -Wextra -Werror -fsyntax-only passed
+MSVC linking and physical hardware execution: NOT performed
+No robot connection or motion was performed during validation.

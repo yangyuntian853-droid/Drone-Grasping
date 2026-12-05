@@ -1,3 +1,5 @@
+> 最新进展：当前 C++ 分级入口已升级为实际 RGB-D、−Y 面跟踪与速度同步；与旧 Python 演示不再功能一致。以 [SURFACE_SYNC.md](aubo_track_demo_cpp/SURFACE_SYNC.md) 为准。实机工程位于 [../aubo_real_control](../aubo_real_control/README.md)。
+
 # control_GY&WJZ —— AUBO i16 运动目标跟踪与控制
 
 本目录收录本项目**控制侧**的全部代码：三个可在 Gazebo 中运行的演示，

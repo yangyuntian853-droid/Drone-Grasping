@@ -85,6 +85,8 @@ public:
     this->period = 2.0 * M_PI * std::sqrt(this->length / this->gravity);
 
     this->logFile.open("/tmp/swing_rate.txt", std::ios::trunc);
+    truthFile.open("/tmp/swing_truth.csv", std::ios::trunc);
+    truthFile.precision(12);truthFile<<"t,x,y,z,cmd_x,cmd_y,cmd_z\n";
 
     gzmsg << "[swing::PoseDriver] pivot=[" << this->pivot << "] L=" << this->length
           << " A=" << this->amp * 180.0 / M_PI << "deg  T=" << this->period
@@ -116,6 +118,11 @@ public:
     }
 
     this->model.SetWorldPoseCmd(_ecm, pose);
+    if(t-lastTruth>=.02){
+      auto actual=gz::sim::worldPose(this->model.Entity(),_ecm).Pos();
+      truthFile<<t<<','<<actual.X()<<','<<actual.Y()<<','<<actual.Z()<<','<<pose.Pos().X()<<','<<pose.Pos().Y()<<','<<pose.Pos().Z()<<'\n';
+      lastTruth=t;
+    }
 
     // 每秒报告一次驱动次数，用来验证"跟随物理步长"而不是服务往返
     ++this->ticks;
@@ -133,6 +140,7 @@ public:
         this->logFile.flush();
       }
       this->ticks = 0;
+      truthFile.flush();
       this->lastReport = t;
     }
 
@@ -158,6 +166,7 @@ private:
   long ticks{0};
   double lastReport{0.0};
   std::ofstream logFile;
+  std::ofstream truthFile;double lastTruth=-1.;
 };
 }  // namespace swing
 

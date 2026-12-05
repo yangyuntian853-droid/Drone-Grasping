@@ -1,0 +1,87 @@
+<?xml version="1.0" ?>
+<!--
+  aubo_fast.sdf —— 与 Gazebo 自带 empty.sdf 等价的场景，但物理步长改成 4 ms。
+
+  目的：提高实时因子（RTF）。
+  empty.sdf 默认 max_step_size = 0.001（1 ms），每秒要算 1000 步；
+  改成 0.004（4 ms）后每秒 250 步，CPU 压力约降到 1/4。
+
+  注意：步长变大，接触求解精度会下降。本项目只做运动学搬运（位置伺服直接设关节角），
+  接触精度不影响结果，所以这个取舍是安全的。
+
+  世界名保持 "empty"，这样 ros_gz_sim create -world empty 不用改。
+-->
+<sdf version="1.6">
+  <world name="empty">
+    <physics name="4ms" type="ignored">
+      <max_step_size>0.004</max_step_size>
+      <real_time_factor>0.25</real_time_factor>
+    </physics>
+
+    <plugin filename="gz-sim-physics-system" name="gz::sim::systems::Physics"/>
+    <plugin filename="gz-sim-user-commands-system" name="gz::sim::systems::UserCommands"/>
+    <plugin filename="gz-sim-scene-broadcaster-system" name="gz::sim::systems::SceneBroadcaster"/>
+    <plugin filename="gz-sim-contact-system" name="gz::sim::systems::Contact"/>
+
+    <plugin filename="gz-sim-sensors-system" name="gz::sim::systems::Sensors">
+      <render_engine>ogre2</render_engine>
+    </plugin>
+    <model name="grading_camera">
+      <static>true</static>
+      <pose>0.20 -0.60 0.50 0 0 0.994837674</pose>
+      <link name="camera_link">
+        <sensor name="rgbd" type="rgbd_camera">
+          <topic>/grading_camera</topic>
+          <always_on>true</always_on><update_rate>30</update_rate>
+          <camera>
+            <horizontal_fov>1.047197551</horizontal_fov>
+            <image><width>320</width><height>240</height><format>R8G8B8</format></image>
+            <clip><near>0.08</near><far>2.0</far></clip>
+            <depth_camera><clip><near>0.08</near><far>2.0</far></clip></depth_camera>
+          </camera>
+        </sensor>
+      </link>
+    </model>
+    <light type="directional" name="sun">
+      <cast_shadows>false</cast_shadows>
+      <pose>0 0 10 0 0 0</pose>
+      <diffuse>0.8 0.8 0.8 1</diffuse>
+      <specular>0.2 0.2 0.2 1</specular>
+      <attenuation>
+        <range>1000</range>
+        <constant>0.9</constant>
+        <linear>0.01</linear>
+        <quadratic>0.001</quadratic>
+      </attenuation>
+      <direction>-0.5 0.1 -0.9</direction>
+    </light>
+
+    <model name="ground_plane">
+      <static>true</static>
+      <link name="link">
+        <collision name="collision">
+          <geometry>
+            <plane>
+              <normal>0 0 1</normal>
+              <size>100 100</size>
+            </plane>
+          </geometry>
+        </collision>
+        <visual name="visual">
+          <geometry>
+            <plane>
+              <normal>0 0 1</normal>
+              <size>100 100</size>
+            </plane>
+          </geometry>
+          <material>
+            <ambient>0.8 0.8 0.8 1</ambient>
+            <diffuse>0.8 0.8 0.8 1</diffuse>
+            <specular>0.8 0.8 0.8 1</specular>
+          </material>
+        </visual>
+      </link>
+    </model>
+
+  </world>
+</sdf>
