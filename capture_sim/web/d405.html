@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="RealSense D405 和 AUBO 机械臂实时监控。">
+  <title>D405 与 AUBO 实机监控</title>
+  <link rel="stylesheet" href="/d405.css">
+  <script defer src="/d405.js"></script>
+</head>
+<body>
+  <main class="layout">
+    <header class="page-header">
+      <div class="identity">
+        <span class="camera-icon" aria-hidden="true"><i></i></span>
+        <div>
+          <h1>实机监控</h1>
+          <p class="device">RealSense D405 <span>·</span> AUBO</p>
+        </div>
+      </div>
+      <span class="monitor-label">只读监控</span>
+    </header>
+
+    <div class="dashboard">
+      <section class="camera-section" aria-labelledby="camera-title">
+        <header class="section-header">
+          <div><h2 id="camera-title">腕部相机</h2><p class="device" id="device-spec">640 × 480</p></div>
+          <div class="connection" id="connection" data-phase="starting" role="status">正在连接</div>
+        </header>
+
+    <section class="controls" aria-label="相机采集控制">
+      <div class="actions">
+        <div class="rate">
+          <label for="fps">相机帧率</label>
+          <select id="fps" disabled><option value="30">30 FPS</option></select>
+        </div>
+        <button id="toggle" type="button" disabled>停止预览</button>
+      </div>
+      <dl class="metrics">
+        <div><dt>实测帧率</dt><dd><span id="observed">—</span><span class="unit"> FPS</span></dd></div>
+        <div><dt>RGB / 深度时间差</dt><dd><span id="offset">—</span><span class="unit"> ms</span></dd></div>
+        <div><dt>范围内像素</dt><dd><span id="coverage">—</span><span class="unit"> %</span></dd></div>
+      </dl>
+    </section>
+
+    <div id="notice" class="notice" role="alert" hidden></div>
+
+    <section class="views" aria-label="实时相机画面">
+      <article class="view">
+        <header class="view-header"><h2>彩色图像</h2><span class="format">RGB</span></header>
+        <div class="viewport">
+          <canvas id="rgb" width="640" height="480" role="img" aria-label="D405 实时彩色图像"></canvas>
+          <div class="placeholder">等待彩色图像</div>
+        </div>
+        <footer class="view-footer tag-status">
+          <span>AprilTag ID 0</span><strong id="tag-status" data-state="idle">等待画面</strong>
+          <span id="tag-distance" class="tag-distance"></span>
+        </footer>
+      </article>
+      <article class="view">
+        <header class="view-header"><h2>深度图像</h2><span class="format">Z16</span></header>
+        <div class="viewport">
+          <canvas id="depth" width="640" height="480" role="img" aria-label="对齐到彩色视角的实时深度图像"></canvas>
+          <div class="placeholder">等待深度图像</div>
+        </div>
+        <footer class="view-footer depth-legend">
+          <span>70 mm</span><span class="depth-scale" aria-hidden="true"></span><span>500 mm</span>
+        </footer>
+      </article>
+    </section>
+    <p class="hint">彩色深度为 70–500 mm，蓝灰表示超出范围，黑色表示无读数。</p>
+      </section>
+
+      <section class="robot-section" aria-labelledby="robot-title">
+        <header class="section-header">
+          <div><h2 id="robot-title">机械臂</h2><p class="device" id="robot-address">正在连接控制柜</p></div>
+          <div class="connection" id="robot-connection" data-phase="starting" role="status">正在连接</div>
+        </header>
+        <div class="robot-panel">
+          <p class="robot-notice" id="robot-notice" role="status" hidden>控制柜未响应，等待重连。</p>
+          <dl class="robot-summary">
+            <div><dt>机械臂状态</dt><dd id="robot-mode">—</dd></div>
+            <div><dt>安全状态</dt><dd id="robot-safety">—</dd></div>
+            <div><dt>操作模式</dt><dd id="robot-operation">—</dd></div>
+            <div><dt>程序状态</dt><dd id="robot-runtime">—</dd></div>
+          </dl>
+          <section class="telemetry">
+            <h3>关节角度 <span>°</span></h3>
+            <dl id="joints" class="telemetry-grid">
+              <div><dt>J1</dt><dd>—</dd></div><div><dt>J2</dt><dd>—</dd></div>
+              <div><dt>J3</dt><dd>—</dd></div><div><dt>J4</dt><dd>—</dd></div>
+              <div><dt>J5</dt><dd>—</dd></div><div><dt>J6</dt><dd>—</dd></div>
+            </dl>
+          </section>
+          <section class="telemetry">
+            <h3>末端 TCP <span>基座坐标 · mm</span></h3>
+            <dl id="tcp" class="telemetry-grid">
+              <div><dt>X</dt><dd>—</dd></div><div><dt>Y</dt><dd>—</dd></div><div><dt>Z</dt><dd>—</dd></div>
+            </dl>
+          </section>
+          <footer class="robot-footer">
+            <div><strong>DO00</strong> <span>电磁阀输出</span></div>
+            <output id="do00" data-active="unknown">—</output>
+          </footer>
+        </div>
+      </section>
+    </div>
+  </main>
+</body>
+</html>
