@@ -2,6 +2,12 @@
 
 网页显示 AUBO 六轴关节角、基座坐标系下的 TCP 位置、机械臂模式、安全状态和 DO00、DO01。连接 RealSense D405 后，页面同时显示 RGB、对齐深度图和 AprilTag 36h11 ID 0 的光轴深度。下方提供路径检查、预对位、抓取及 AuboSim 演示入口。
 
+## 2026-12-09 更新监控页面与后端
+
+- 替换 [监控页面](capture_sim/web/d405.html)和 [本地监控服务](capture_sim/d405_viewer.py)。机械臂面板新增 DO01 读回，控制区新增四种模式切换、预对位路线检查和悬停对照测试。
+- 新增[抓取控制后端](capture_sim/pick_control.py)及相机、标定和控制柜反馈依赖。固定板模式支持中继观察与停稳复拍，移动板模式支持连续修正。
+- 新增[依赖清单](requirements.txt)、[离线测试](tests/)与 [AuboSim 官方演示构建入口](tools/aubo-official-demos/CMakeLists.txt)。独立拉取本分支后，按[安装说明](#安装并打开监控页)运行。
+
 ## Windows 网线直连
 
 1. 用网线连接电脑的以太网口与 AUBO 控制柜的以太网口，确认控制柜已启动。
