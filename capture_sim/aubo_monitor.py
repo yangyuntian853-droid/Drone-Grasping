@@ -5,6 +5,7 @@ from math import degrees, isfinite
 from threading import Event, Lock, Thread
 from time import monotonic
 
+from .aubo_io import suction_output_states
 from .aubo_rpc import AuboRpc
 
 
@@ -54,18 +55,21 @@ class RobotMonitor:
 
     def read_snapshot(self, model):
         prefix = self.robot
-        snapshot = {"model": model}
-        for key, method in (
+        fields = (
             ("mode", "RobotState.getRobotModeType"),
             ("operation", "RobotManage.getOperationalMode"),
             ("safety", "RobotState.getSafetyModeType"),
             ("steady", "RobotState.isSteady"),
             ("joints_deg", "RobotState.getJointPositions"),
             ("tcp", "RobotState.getTcpPose"),
-        ):
-            snapshot[key] = self.rpc(f"{prefix}.{method}")
-        snapshot["runtime"] = self.rpc("RuntimeMachine.getStatus")
-        snapshot["do00"] = self.rpc(f"{prefix}.IoControl.getStandardDigitalOutput", 0)
+        )
+        methods = [f"{prefix}.{method}" for _, method in fields]
+        *values, runtime, mask = self.rpc.batch([*methods, "RuntimeMachine.getStatus",
+                                                  f"{prefix}.IoControl.getStandardDigitalOutputs"])
+        snapshot = {key: value for (key, _), value in zip(fields, values, strict=True)}
+        snapshot.update(model=model, runtime=runtime)
+        outputs = suction_output_states(mask)
+        snapshot.update({name.lower(): on for name, on in outputs.items()})
         for key in ("joints_deg", "tcp"):
             values = snapshot[key]
             if (not isinstance(values, list) or len(values) != 6 or

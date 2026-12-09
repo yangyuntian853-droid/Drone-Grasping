@@ -18,8 +18,60 @@
           <p class="device">RealSense D405 <span>·</span> AUBO</p>
         </div>
       </div>
-      <span class="monitor-label">只读监控</span>
     </header>
+
+    <section class="pick-panel" aria-labelledby="pick-title">
+      <div class="pick-heading">
+        <div><h2 id="pick-title">控制模式</h2><p id="pick-status" class="device" role="status" aria-live="polite">正在连接监控服务</p></div>
+        <div class="pick-actions">
+          <select id="pick-mode" aria-label="机械臂控制模式" disabled>
+            <option value="github">GitHub 跟随抓取 · 固定板</option>
+            <option value="fixed">官方流程抓取 · MoveLine</option>
+            <option value="moving">静抓动 · 移动板 ServoJ</option>
+            <option value="demo">官方原版演示 · AuboSim</option>
+          </select>
+          <div class="pick-actions" id="grab-actions">
+            <button id="pick-plan" type="button" disabled>检查预对位</button>
+            <button id="pick-preposition" type="button" disabled>移动到预对位</button>
+            <button id="pick-start" type="button" disabled>开始抓取</button>
+            <button id="pick-stop" type="button" disabled>停止</button>
+          </div>
+        </div>
+      </div>
+      <div id="demo-pane" hidden>
+        <p class="device">在本机 AuboSim 中运行 SDK 原版点位和轨迹。</p>
+        <div class="pick-actions">
+          <select id="demo-example" aria-label="官方演示实例">
+            <option value="moveline">MoveLine · example_movel_i5</option>
+            <option value="servoj">ServoJ · example_servoj</option>
+          </select>
+          <button id="demo-check" type="button" disabled>检查 AuboSim</button>
+          <button id="demo-start" type="button" disabled>运行原版演示</button>
+          <button id="demo-stop" type="button" disabled>停止演示</button>
+        </div>
+        <p id="demo-error" class="notice pick-error" role="alert" hidden></p>
+        <pre id="demo-log" aria-label="官方演示的进程输出" hidden></pre>
+      </div>
+      <dl class="pick-metrics" id="pick-metrics" hidden>
+        <div id="pick-gap-row"><dt>剩余距离</dt><dd><span id="pick-gap">—</span> mm</dd></div>
+        <div id="pick-lateral-row"><dt>横向偏差</dt><dd><span id="pick-lateral">—</span> mm</dd></div>
+        <div id="pick-depth-row"><dt>标签深度</dt><dd><span id="pick-depth">—</span> mm</dd></div>
+        <div id="pick-age-row"><dt>图像延迟</dt><dd><span id="pick-age">—</span> ms</dd></div>
+        <div id="pick-commands-row" hidden><dt>已受理指令</dt><dd id="pick-commands">—</dd></div>
+        <div id="pick-motion-row" hidden><dt>实测末端位移</dt><dd><span id="pick-motion">—</span> mm</dd></div>
+        <div id="pick-target-speed-row" hidden><dt>标定板速度</dt><dd><span id="pick-target-speed">—</span> mm/s</dd></div>
+      </dl>
+      <p id="pick-note" class="device pick-note" role="status" hidden></p>
+      <p id="pick-error" class="notice pick-error" role="alert" hidden></p>
+      <details class="hover-comparison" id="hover-comparison">
+        <summary>悬停对照测试（不开阀）</summary>
+        <div class="pick-actions">
+          <button id="hover-plan" type="button" disabled>检查对照路线</button>
+          <button id="hover-test" type="button" disabled>测试当前模式</button>
+        </div>
+        <p class="device" id="hover-results" role="status" hidden></p>
+      </details>
+    </section>
 
     <div class="dashboard">
       <section class="camera-section" aria-labelledby="camera-title">
@@ -99,8 +151,11 @@
             </dl>
           </section>
           <footer class="robot-footer">
-            <div><strong>DO00</strong> <span>电磁阀输出</span></div>
-            <output id="do00" data-active="unknown">—</output>
+            <p>电磁阀输出</p>
+            <div class="suction-outputs">
+              <div><strong id="do00-label">DO00</strong><output id="do00" aria-labelledby="do00-label" data-active="unknown">—</output></div>
+              <div><strong id="do01-label">DO01</strong><output id="do01" aria-labelledby="do01-label" data-active="unknown">—</output></div>
+            </div>
           </footer>
         </div>
       </section>

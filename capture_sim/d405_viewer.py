@@ -5,15 +5,21 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
-from threading import Condition, Thread
-from time import monotonic
+import socket
+from threading import Condition, Lock, Thread
+from time import monotonic, time
 from urllib.parse import parse_qs, urlsplit
 
 import cv2
 import numpy as np
 
 from .aubo_monitor import RobotMonitor
+from .aubo_calibration import DEFAULT_DIR
+from .aubo_demo import DEFAULT_DIR as DEFAULT_DEMO_DIR, DemoSession
 from .d405 import FPS, HEIGHT, WIDTH, available_fps, open_camera, rgbd_frame
+from .pick_control import PickSession
+from .pick_vision import TagFrame, tag_corners
+from .aubo_target import SUPPORTED_CLOCKS
 from .vision import TagCamera, robust_depth_point
 
 
@@ -40,22 +46,42 @@ def preview_jpeg(color, depth_m):
     return jpeg.tobytes(), cv2.countNonZero(in_range) / depth_m.size
 
 
+TAG_INTERIOR = np.array([(x, y) for x in np.linspace(.16, .84, 21)
+                         for y in np.linspace(.16, .84, 21)], dtype=np.float32).reshape(1, -1, 2)
+DEPTH_NEIGHBORS = np.array([(x, y) for x in (-1, 0, 1) for y in (-1, 0, 1)])
+
+
+def tag_depth_support(depth, mapping, corners, center_z):
+    xy = np.rint(cv2.perspectiveTransform(TAG_INTERIOR, mapping)[0]).astype(int)
+    if np.any(xy < 1) or np.any(xy >= [depth.shape[1] - 1, depth.shape[0] - 1]):
+        return None
+    neighbors = xy[:, None, :] + DEPTH_NEIGHBORS[None, :, :]
+    depths = depth[neighbors[:, :, 1], neighbors[:, :, 0]]
+    usable = np.isfinite(depths) & (depths >= .07) & (depths <= .50) & (np.abs(depths - center_z) < .035)
+    counts = np.count_nonzero(usable, axis=1)
+    ordered = np.sort(np.where(usable, depths, np.inf), axis=1)
+    zz = ordered[np.arange(len(xy)), np.maximum(0, (counts - 1) // 2)]
+    valid = counts >= 5
+    points = xy[valid]
+    if len(np.unique(points, axis=0)) < 24 or np.any(np.ptp(points, axis=0) < .42 * np.ptp(corners, axis=0)):
+        return None
+    return np.column_stack((points, zz[valid]))
+
+
 def mark_tag(detector, color, depth, intrinsics):
-    corners, ids, _ = detector.detectMarkers(color)
-    if ids is None:
-        return "missing", None
-    matches = np.flatnonzero(ids.ravel() == 0)
-    if len(matches) != 1:
-        return ("multiple" if len(matches) else "missing"), None
-    index = int(matches[0])
-    uv = corners[index].reshape(4, 2)
+    matches, uv = tag_corners(detector, color)
+    if uv is None:
+        return ("multiple" if len(matches) else "missing"), None, None, None
     unit_square = np.float32([[0, 0], [1, 0], [1, 1], [0, 1]])
     mapping = cv2.getPerspectiveTransform(unit_square, uv)
     center = cv2.perspectiveTransform(np.float32([[[.5, .5]]]), mapping)[0, 0]
     point = robust_depth_point(depth, center, intrinsics)
     border = (220, 238, 126) if point is not None else (80, 185, 255)
-    cv2.aruco.drawDetectedMarkers(color, [corners[index]], ids[index:index + 1], border)
-    return ("depth", float(point[2] * 1000)) if point is not None else ("rgb", None)
+    cv2.aruco.drawDetectedMarkers(color, [uv.reshape(1, 4, 2)], np.array([[0]], np.int32), border)
+    if point is None:
+        return "rgb", None, uv, None
+    z = float(point[2])
+    return "depth", z, uv, tag_depth_support(depth, mapping, uv, z)
 
 
 class Preview:
@@ -71,7 +97,9 @@ class Preview:
         self.usb = None
         self.error = None
         self.sequence = 0
+        self.depth_tag_count = 0
         self.frame = None
+        self.tag_frames = deque(maxlen=12)
         self.worker = Thread(target=self.run, name="D405 capture", daemon=True)
 
     def state(self):
@@ -91,6 +119,7 @@ class Preview:
                 self.fps, self.running = fps, running
                 self.phase = "starting" if running else "stopping"
                 self.error = self.frame = None
+                self.tag_frames.clear()
                 self.revision += 1
                 self.changed.notify_all()
             return self.state()
@@ -104,6 +133,15 @@ class Preview:
             )
             if self.frame is not None and self.frame[0] > after:
                 return self.frame
+
+    def tag_before(self, stamp):
+        with self.changed:
+            if self.phase == "live":
+                return next((tag for tag in reversed(self.tag_frames) if tag.stamp <= stamp), None)
+
+    def tag_counts(self):
+        with self.changed:
+            return self.sequence, self.depth_tag_count
 
     def close(self):
         with self.changed:
@@ -140,8 +178,11 @@ class Preview:
                     if self.revision == handled:
                         self.phase = "error"
                         self.frame = None
+                        self.tag_frames.clear()
                         self.error = str(error)
                         self.changed.notify_all()
+                        if not self.changed.wait_for(lambda: self.closed or self.revision != handled, timeout=2.):
+                            handled = -1
 
     def capture(self, fps, revision):
         timestamps = deque()
@@ -161,28 +202,49 @@ class Preview:
                     continue
                 color, depth, timestamp, domain, offset = pair
                 last_pair = monotonic()
-                if domain != previous_domain or (timestamps and timestamp <= timestamps[-1]):
+                clock_changed = domain != previous_domain or (timestamps and timestamp <= timestamps[-1])
+                if clock_changed:
                     timestamps.clear()
                     previous_domain = domain
                 timestamps.append(timestamp)
                 while len(timestamps) > 2 and timestamp - timestamps[0] > 1000:
                     timestamps.popleft()
                 observed = 1000 * (len(timestamps) - 1) / (timestamp - timestamps[0]) if len(timestamps) > 1 else None
-                tag, tag_z = mark_tag(detector, color, depth, intrinsics)
+                tag, tag_z, corners, support = mark_tag(detector, color, depth, intrinsics)
                 jpeg, coverage = preview_jpeg(color, depth)
                 with self.changed:
                     if self.closed or self.revision != revision:
                         return
                     self.sequence += 1
+                    if tag == "depth":
+                        self.depth_tag_count += 1
                     self.usb = calibration["usb"]
                     self.phase = "live"
-                    self.frame = self.sequence, jpeg, observed, coverage, offset, tag, tag_z
+                    self.error = None
+                    self.frame = self.sequence, jpeg, observed, coverage, offset, tag, None if tag_z is None else tag_z * 1000
+                    if clock_changed:
+                        self.tag_frames.clear()
+                    if domain in SUPPORTED_CLOCKS and -.015 <= time() - timestamp / 1000 <= .20:
+                        self.tag_frames.append(TagFrame(timestamp / 1000, calibration["serial"],
+                                                        intrinsics, corners, tag_z, support))
                     self.changed.notify_all()
 
 
-def serve(port, serial, robot_host="192.168.192.88", robot_source_ip="192.168.192.55", robot_name="rob1"):
+class LocalMonitorServer(ThreadingHTTPServer):
+    def server_bind(self):
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.allow_reuse_address = False
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
+def serve(port, serial, robot_host="192.168.192.88", robot_source_ip="192.168.192.55",
+          robot_name="rob1", calibration=DEFAULT_DIR, demo_directory=DEFAULT_DEMO_DIR):
     preview = Preview(serial)
     robot = RobotMonitor(robot_host, robot_source_ip, robot_name)
+    pickup = PickSession(preview, robot, robot_host, robot_source_ip, robot_name, calibration)
+    demos = DemoSession(demo_directory)
+    command_lock = Lock()
     web = Path(__file__).parent / "web"
     assets = {
         "/": ("d405.html", "text/html; charset=utf-8"),
@@ -236,6 +298,10 @@ def serve(port, serial, robot_host="192.168.192.88", robot_source_ip="192.168.19
                 self.send(preview.state())
             elif route.path == "/api/robot":
                 self.send(robot.state())
+            elif route.path == "/api/pick":
+                self.send(pickup.state())
+            elif route.path == "/api/demo":
+                self.send(demos.state())
             elif route.path == "/api/frame":
                 try:
                     after = int(parse_qs(route.query).get("after", ["0"])[0])
@@ -261,7 +327,7 @@ def serve(port, serial, robot_host="192.168.192.88", robot_source_ip="192.168.19
         def do_POST(self):
             if not self.allow():
                 return
-            if self.path != "/api/settings":
+            if self.path not in ("/api/settings", "/api/pick", "/api/demo"):
                 self.send({"error": "Not found."}, status=404)
                 return
             try:
@@ -272,13 +338,27 @@ def serve(port, serial, robot_host="192.168.192.88", robot_source_ip="192.168.19
                 settings = json.loads(self.rfile.read(length))
                 if not isinstance(settings, dict):
                     raise ValueError("Expected a JSON object.")
-                result = preview.request(settings.get("fps"), settings.get("running"))
+                action = settings.get("action")
+                if self.path == "/api/pick" and action == "stop":
+                    result = pickup.action(action, settings.get("mode", "tracking"))
+                elif self.path == "/api/settings":
+                    result = pickup.settings(settings.get("fps"), settings.get("running"))
+                else:
+                    with command_lock:
+                        if self.path == "/api/pick":
+                            if demos.state()["active"]:
+                                raise ValueError("请先结束 AuboSim 演示，再开始实机抓取。")
+                            result = pickup.action(action, settings.get("mode", "tracking"))
+                        else:
+                            if action != "stop" and pickup.state()["active"]:
+                                raise ValueError("实机抓取正在运行，请先等待本轮结束。")
+                            result = demos.action(action, settings.get("example"))
             except ValueError as error:
                 self.send({"error": str(error)}, status=400)
             else:
                 self.send(result)
 
-    with ThreadingHTTPServer(("127.0.0.1", port), Handler) as server:
+    with LocalMonitorServer(("127.0.0.1", port), Handler) as server:
         preview.worker.start()
         robot.worker.start()
         print(f"D405 + AUBO monitor: http://127.0.0.1:{port}", flush=True)
@@ -287,6 +367,8 @@ def serve(port, serial, robot_host="192.168.192.88", robot_source_ip="192.168.19
         except KeyboardInterrupt:
             pass
         finally:
+            pickup.close()
+            demos.close()
             robot.close()
             preview.close()
 
@@ -299,10 +381,14 @@ def main():
     parser.add_argument("--robot-source-ip", default="192.168.192.55",
                         help="Local Ethernet IPv4; pass an empty string to use the system route.")
     parser.add_argument("--robot-name", default="rob1")
+    parser.add_argument("--calibration", type=Path, default=DEFAULT_DIR)
+    parser.add_argument("--official-demo-dir", type=Path, default=DEFAULT_DEMO_DIR,
+                        help="Directory of the original C++ AuboSim demo executables")
     args = parser.parse_args()
     if not 1 <= args.port <= 65535:
         parser.error("Choose a port between 1 and 65535.")
-    serve(args.port, args.serial, args.robot_host, args.robot_source_ip, args.robot_name)
+    serve(args.port, args.serial, args.robot_host, args.robot_source_ip, args.robot_name, args.calibration,
+          args.official_demo_dir)
 
 
 if __name__ == "__main__":

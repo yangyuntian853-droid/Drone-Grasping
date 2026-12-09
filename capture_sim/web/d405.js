@@ -22,7 +22,33 @@ const robotOperation = document.querySelector("#robot-operation");
 const robotRuntime = document.querySelector("#robot-runtime");
 const robotJoints = [...document.querySelectorAll("#joints dd")];
 const robotTcp = [...document.querySelectorAll("#tcp dd")];
-const do00 = document.querySelector("#do00");
+const suctionOutputs = ["do00", "do01"].map(id => document.getElementById(id));
+const pickStart = document.querySelector("#pick-start");
+const pickMode = document.querySelector("#pick-mode");
+const pickPlan = document.querySelector("#pick-plan");
+const pickPreposition = document.querySelector("#pick-preposition");
+const pickStop = document.querySelector("#pick-stop");
+const pickStatus = document.querySelector("#pick-status");
+const pickNote = document.querySelector("#pick-note");
+const pickError = document.querySelector("#pick-error");
+const grabActions = document.querySelector("#grab-actions");
+const hardwareDashboard = document.querySelector(".dashboard");
+const hoverComparison = document.querySelector("#hover-comparison");
+const demoPane = document.querySelector("#demo-pane");
+const demoExample = document.querySelector("#demo-example");
+const demoCheck = document.querySelector("#demo-check");
+const demoStart = document.querySelector("#demo-start");
+const demoStop = document.querySelector("#demo-stop");
+const demoError = document.querySelector("#demo-error");
+const demoLog = document.querySelector("#demo-log");
+const hoverPlan = document.querySelector("#hover-plan");
+const hoverTest = document.querySelector("#hover-test");
+const hoverResults = document.querySelector("#hover-results");
+const pickMetrics = document.querySelector("#pick-metrics");
+const pickFields = {
+  gap_mm: "#pick-gap", lateral_mm: "#pick-lateral", depth_mm: "#pick-depth", age_ms: "#pick-age",
+  commands_sent: "#pick-commands", actual_shift_mm: "#pick-motion", target_speed_mm_s: "#pick-target-speed",
+};
 const phases = {
   starting: "正在连接",
   live: "实时预览",
@@ -44,6 +70,15 @@ let sequence = 0;
 let generation = 0;
 let pending = false;
 let supported = "";
+let pick = { phase: "offline", active: false };
+let pickPending = false;
+let pickRevision = 0;
+let pickRequestError = "";
+let demo = { phase: "idle", active: false };
+let demoPending = false;
+let demoRevision = 0;
+let demoRequestError = "";
+let robotState = { phase: "starting" };
 
 const tagLabels = { missing: "未识别", rgb: "已识别 · 深度不可用", depth: "已识别", multiple: "画面中有多个 ID 0" };
 const robotLabels = {
@@ -93,11 +128,10 @@ function showState(state) {
     spec.textContent = `${state.width} × ${state.height}${state.usb ? ` · USB ${state.usb}` : ""}`;
   }
   toggle.textContent = phase === "live" || phase === "starting" ? "停止预览" : "开始预览";
-  toggle.disabled = pending || !["live", "paused", "error"].includes(phase);
-  fps.disabled = pending || !supported || !["live", "paused"].includes(phase);
+  updateControls();
 
   if (phase === "error") {
-    showNotice(`请检查 D405 的 USB 连接，并关闭正在占用相机的程序，再点击开始预览。${state.error ? ` ${state.error}` : ""}`);
+    showNotice(`正在尝试重连 D405。请检查 USB 连接及相机占用。${state.error ? ` ${state.error}` : ""}`);
   } else if (phase === "offline") {
     showNotice("无法连接本地预览服务。请确认 D405 预览程序正在运行。");
   } else {
@@ -199,6 +233,8 @@ async function updateSettings(running) {
 }
 
 function showRobot(state) {
+  robotState = state;
+  showPick();
   const live = state.phase === "live";
   const badgePhase = { live: "live", starting: "starting", offline: "error" }[state.phase];
   if (robotBadge.dataset.phase !== badgePhase) {
@@ -220,8 +256,215 @@ function showRobot(state) {
       field.textContent = live && Number.isFinite(values?.[index]) ? values[index].toFixed(1) : "—";
     });
   }
-  do00.dataset.active = live && typeof state.do00 === "boolean" ? String(state.do00) : "unknown";
-  do00.textContent = { true: "ON", false: "OFF", unknown: "—" }[do00.dataset.active];
+  for (const output of suctionOutputs) {
+    const on = state[output.id];
+    output.dataset.active = live && typeof on === "boolean" ? String(on) : "unknown";
+    output.textContent = { true: "ON", false: "OFF", unknown: "—" }[output.dataset.active];
+  }
+}
+
+function updateControls() {
+  const grabbing = pick.active || pickPending;
+  const demoMode = pickMode.value === "demo";
+  const movingMode = pickMode.value === "moving";
+  const demonstrating = demo.active || demoPending;
+  grabActions.hidden = demoMode;
+  demoPane.hidden = !demoMode;
+  hoverComparison.hidden = demoMode || movingMode;
+  hardwareDashboard.hidden = demoMode;
+  pickMode.disabled = grabbing || demonstrating;
+  demoExample.disabled = demonstrating;
+  demoCheck.disabled = grabbing || demonstrating || demo.phase === "offline";
+  demoStart.disabled = demoCheck.disabled || demo.phase !== "ready" || demo.example !== demoExample.value;
+  demoStop.disabled = !demo.active || demoPending;
+  toggle.disabled = pending || grabbing || !["live", "paused", "error"].includes(phase);
+  fps.disabled = pending || grabbing || !supported || !["live", "paused"].includes(phase);
+  pickPlan.disabled = demoMode || demonstrating || pending || grabbing || pick.phase === "offline" || phase !== "live"
+    || robotState.phase !== "live" || robotState.mode !== "Running" || robotState.safety !== "Normal"
+    || robotState.runtime !== "Stopped" || robotState.steady !== true;
+  pickStart.disabled = pickPlan.disabled || robotState.operation !== "Manual"
+    || suctionOutputs.some(output => robotState[output.id] !== false);
+  pickPlan.textContent = movingMode ? "检查跟随起点" : "检查预对位";
+  pickPreposition.hidden = movingMode;
+  pickPreposition.textContent = pick.coarse_stage && pick.planned_mode === pickMode.value ? "移到中继点" : "移动到预对位";
+  pickPreposition.disabled = movingMode || pickStart.disabled || pick.phase !== "planned" || pick.planned_mode !== pickMode.value;
+  hoverPlan.disabled = pickPlan.disabled;
+  hoverTest.disabled = pickStart.disabled || !pick.hover_ready
+    || (pickMode.value === "github" && Boolean(pick.hover_github_error));
+  pickStop.disabled = pickPending || !pick.active || pick.phase === "stopping";
+}
+
+function showDemo() {
+  const selected = demo.example === demoExample.value;
+  const labels = {
+    offline: "演示服务未连接", idle: "选择示例后检查本机 AuboSim",
+    ready: "AuboSim 已通过检查", running: "原版演示正在运行",
+    stopped: "仿真演示已停稳", fault: "演示检查或运行失败",
+    finished: `演示进程已退出 · 返回码 ${demo.exit_code}`,
+  };
+  const label = demoPending ? "正在处理演示请求" : labels[selected ? demo.phase : "idle"];
+  if (pickStatus.textContent !== label) pickStatus.textContent = label;
+  const error = demoRequestError || (selected ? demo.error : "") || "";
+  if (demoError.textContent !== error) demoError.textContent = error;
+  demoError.hidden = !error;
+  const log = (selected ? demo.log : "") || "";
+  if (demoLog.textContent !== log) demoLog.textContent = log;
+  demoLog.hidden = !log;
+}
+
+function showPick() {
+  updateControls();
+  if (pickMode.value === "demo") {
+    pickMetrics.hidden = pickNote.hidden = pickError.hidden = true;
+    showDemo();
+    return;
+  }
+  const labels = {
+    offline: "抓取服务未连接", waiting: "正在预检并定位标签", tracking: "连续视觉对位与靠近",
+    moving_ready: "移动板跟随起点已通过检查", moving_recheck: "目标移出吸取窗口 · 正在重新定位",
+    planning: "正在检查候选视点和后续抓取路线",
+    planned: pick.coarse_stage ? "找到中继观察位 · 等待执行" : "找到预对位点 · 等待执行",
+    prepositioning: "低速移动到预对位点", prepositioned: "精抓起点已通过检查",
+    coarse_prepositioning: "MoveLine 移到中继观察位", coarse_rechecking: "已到中继观察位 · 正在复拍",
+    hover_ready: "悬停对照路线已检查", hover_done: "悬停对照测试结束",
+    github_handoff_check: "正在检查 GitHub 接管路线",
+    github_servo_start: "正在启动 ServoJ · 等待首条指令回执",
+    fixed_prepositioning: "MoveLine 低速预对位", fixed_tracking: "MoveLine 靠近抓取点",
+    settling: "正在停稳并复核位姿", valve: "正在开启并确认 DO00、DO01", stopping: "正在停止伺服",
+    return_check: "两路已开启 · 正在检查回位路线", returning: "带载返回本轮起点",
+    stopped: "本轮已停止", fault: "本轮已中断",
+    engaged: pick.returned_to_start ? "已返回本轮起点 · 两路保持开启" : "本轮已确认两路开启 · 真空反馈未接入",
+  };
+  const enabled = suctionOutputs.filter(output => robotState[output.id] === true)
+    .map(output => output.id.toUpperCase());
+  const idle = robotState.phase !== "live" || phase !== "live" ? "等待相机和控制柜上线"
+    : enabled.length ? `${enabled.join("、")} 已开启，请先在示教器上确认并复位`
+      : pickStart.disabled ? "等待控制柜就绪并停稳" : "确认运动范围净空后，可开始单次抓取";
+  const githubLabels = {
+    APPROACH: "GitHub 粗接近", MATCH_SPEED: "GitHub 精跟随 · 匹配速度",
+    VELOCITY_SYNCHRONIZED: "GitHub 速度已同步 · 核对位姿", SYNC_READY: "GitHub 同步就绪 · 等待停稳",
+  };
+  const trackingBoard = Number.isFinite(pick.target_speed_mm_s);
+  const label = pick.phase === "github_follow"
+    ? (pick.actual_motion ? `实机已动 · ${githubLabels[pick.github_phase]}` : "指令已受理 · 等待实机位移")
+    : trackingBoard && !pick.capture_window ? "正在跟随移动板 · 等待低速吸取窗口" : labels[pick.phase] || idle;
+  if (pickStatus.textContent !== label) pickStatus.textContent = label;
+  const fixedMove = ["coarse_prepositioning", "fixed_prepositioning", "fixed_tracking", "returning"].includes(pick.phase);
+  const useWaypointDistance = fixedMove || pick.phase === "prepositioning";
+  const showServoFeedback = Number.isInteger(pick.commands_sent);
+  const servoFeedbackOnly = showServoFeedback && pick.phase === "fault";
+  pickMetrics.hidden = !useWaypointDistance && !showServoFeedback && pick.phase !== "tracking";
+  document.getElementById("pick-gap-row").hidden = servoFeedbackOnly;
+  document.getElementById("pick-lateral-row").hidden = useWaypointDistance || servoFeedbackOnly;
+  document.getElementById("pick-depth-row").hidden = fixedMove || servoFeedbackOnly;
+  document.getElementById("pick-age-row").hidden = fixedMove || servoFeedbackOnly;
+  document.getElementById("pick-commands-row").hidden = !showServoFeedback;
+  document.getElementById("pick-motion-row").hidden = !showServoFeedback;
+  document.getElementById("pick-target-speed-row").hidden = !trackingBoard;
+  for (const [metric, selector] of Object.entries(pickFields)) {
+    const value = metric === "gap_mm" && useWaypointDistance ? pick.remaining_mm : pick[metric];
+    document.querySelector(selector).textContent = value ?? "—";
+  }
+  const modeChanged = pick.phase === "planned" && pick.planned_mode !== pickMode.value;
+  const note = modeChanged ? "已切换控制模式，请重新检查预对位。" : (pick.note || "")
+    + (pick.phase === "planned" && enabled.length ? `${enabled.join("、")} 已开启，请托稳工件并复位输出后再移动。` : "");
+  if (pickNote.textContent !== note) pickNote.textContent = note;
+  pickNote.hidden = !note;
+  const failedMode = [...pickMode.options].find(option => option.value === pick.control_mode)?.textContent;
+  const failedStage = pick.failed_stage === "github_follow" ? "ServoJ 悬停" : labels[pick.failed_stage];
+  const failure = [failedMode, failedStage, pick.error].filter(Boolean).join(" · ");
+  const error = pickRequestError || failure || pick.hover_github_error || "";
+  if (pickError.textContent !== error) pickError.textContent = error;
+  pickError.hidden = !error;
+  const results = Object.entries(pick.hover_results || {}).map(([mode, result]) => {
+    const label = mode === "fixed" ? "MoveLine" : "GitHub ServoJ";
+    const speed = result.speed_std_mm_s === null ? "—" : `${result.speed_std_mm_s} mm/s`;
+    const frames = result.frames ? `${result.valid_frames}/${result.frames}` : "—";
+    const interval = result.send_p95_ms === null ? "" : ` · 发送间隔 P95 ${result.send_p95_ms} ms`;
+    return `${label} · ${result.seconds} s · 中段速度标准差 ${speed} · 标签有深度帧 ${frames}${interval}`;
+  }).join("\n");
+  if (hoverResults.textContent !== results) hoverResults.textContent = results;
+  hoverResults.hidden = !results;
+}
+
+async function pollDemo() {
+  for (;;) {
+    if (pickMode.value === "demo" || demo.active) {
+      const revision = demoRevision;
+      try {
+        const response = await fetch("/api/demo", { signal: AbortSignal.timeout(3500) });
+        if (!response.ok) throw new Error("演示服务未响应");
+        const state = await response.json();
+        if (revision === demoRevision && !demoPending) demo = state;
+      } catch {
+        if (revision === demoRevision && !demoPending) demo = { ...demo, phase: "offline" };
+      }
+      showPick();
+    }
+    await pause(350);
+  }
+}
+
+async function commandDemo(action) {
+  if (demoPending) return;
+  demoRevision++;
+  demoPending = true;
+  demoRequestError = "";
+  showPick();
+  try {
+    const response = await fetch("/api/demo", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action, example: demoExample.value }), signal: AbortSignal.timeout(7000),
+    });
+    const state = await response.json();
+    if (!response.ok) throw new Error(state.error);
+    demo = state;
+  } catch (error) {
+    demoRequestError = error.name === "TimeoutError" ? "请求结果待确认，请查看演示状态。" : error.message;
+  } finally {
+    demoRevision++;
+    demoPending = false;
+    showPick();
+  }
+}
+
+async function pollPick() {
+  for (;;) {
+    const revision = pickRevision;
+    try {
+      const response = await fetch("/api/pick", { signal: AbortSignal.timeout(1500) });
+      if (!response.ok) throw new Error("抓取服务未响应");
+      const state = await response.json();
+      if (revision === pickRevision && !pickPending) pick = state;
+    } catch {
+      if (revision === pickRevision && !pickPending) pick = { ...pick, phase: "offline" };
+    }
+    showPick();
+    await pause(230);
+  }
+}
+
+async function commandPick(action) {
+  if (pickPending) return;
+  pickRevision++;
+  pickPending = true;
+  pickRequestError = "";
+  showPick();
+  try {
+    const response = await fetch("/api/pick", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action, mode: pickMode.value }), signal: AbortSignal.timeout(1800),
+    });
+    const state = await response.json();
+    if (!response.ok) throw new Error(state.error);
+    pick = state;
+  } catch (error) {
+    pickRequestError = error.name === "TimeoutError" ? "请求结果待确认，请查看抓取状态或示教器。" : error.message;
+  } finally {
+    pickRevision++;
+    pickPending = false;
+    showPick();
+  }
 }
 
 async function pollRobot() {
@@ -241,6 +484,19 @@ async function pollRobot() {
 
 fps.addEventListener("change", () => updateSettings(phase === "live"));
 toggle.addEventListener("click", () => updateSettings(phase !== "live"));
+pickStart.addEventListener("click", () => commandPick("start"));
+pickPlan.addEventListener("click", () => commandPick("plan"));
+pickPreposition.addEventListener("click", () => commandPick("preposition"));
+pickMode.addEventListener("change", showPick);
+demoExample.addEventListener("change", () => { demoRequestError = ""; showPick(); });
+demoCheck.addEventListener("click", () => commandDemo("check"));
+demoStart.addEventListener("click", () => commandDemo("start"));
+demoStop.addEventListener("click", () => commandDemo("stop"));
+hoverPlan.addEventListener("click", () => commandPick("hover_plan"));
+hoverTest.addEventListener("click", () => commandPick("hover_test"));
+pickStop.addEventListener("click", () => commandPick("stop"));
 pollStatus();
 pollFrames();
 pollRobot();
+pollPick();
+pollDemo();
