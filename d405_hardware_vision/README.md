@@ -9,6 +9,16 @@
 | `capture_sim/handeye.py`、`capture_sim/aubo_calibration.py` | 法兰反馈插值、静态取样和手眼外参求解 |
 | `capture_sim/aubo_target.py` | 将曝光时刻的目标观测转换到机械臂基座坐标，可输出 `TARGET_V1` |
 
+## 静抓动视觉与预测
+
+[位姿解算](capture_sim/pick_vision.py)支持通过 `refine_ambiguous=True` 对近正视标签的两组 IPPE 候选分别优化。两解一致且通过角点和深度校验时使用优化结果。移动板模式还会根据标签倾角将内部深度换算到中心，减小单点噪声。
+
+[MovingBoard 和 HoverIntercept](capture_sim/moving_board.py)接收按曝光时间对齐的基座坐标系观测。每帧包含时间戳、标定吸取位的 4×4 变换、板面向外法线和中心深度，使用秒与米。估速使用近 420 ms 的样本。悬停预测评估未来 120 至 700 ms 的候选位姿，预测不会更新观测时间戳。
+
+本目录可用 `python -m pytest -q tests` 运行姿态、深度、异常值和预测测试，需先安装依赖与 pytest。完整的相机同步和机械臂执行见 [software 分支](https://github.com/yangyuntian853-droid/Drone-Grasping/tree/software)。
+
+## 安装与采集
+
 在本目录使用 Windows 上的 Python 3.12。打印标签后将命令里的 60 改为实际黑框边长，单位 mm。
 
 ```powershell

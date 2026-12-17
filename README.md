@@ -2,6 +2,12 @@
 
 当前版本支持 Mac 本机运行的 AUBO i16 六轴空间抓取研究仿真，包含球摆配重、腕部合成 RGB-D 图像、XYZ 预测、分阶段接近、模拟吸盘密封与保持，以及同步浏览器三维视图。三关节 X–Z 台架保留为平面模式。
 
+## 2026-12-17 静抓动视觉与预测拦截
+
+- [实机视觉模块](d405_hardware_vision/README.md)更新 AprilTag 姿态解算，新增[移动板估速和悬停点预测](d405_hardware_vision/capture_sim/moving_board.py)及[离线测试](d405_hardware_vision/tests/test_moving_vision.py)。
+- [监控台和完整程序](https://github.com/yangyuntian853-droid/Drone-Grasping/tree/software)默认仅跟随，不开阀。[控制模块](https://github.com/yangyuntian853-droid/Drone-Grasping/tree/aubo_control/d405_pick_control)包含 ServoJ 执行、关节保护和模拟控制柜测试。
+- 保留[已有实机标定](d405_hardware_vision/calibration/handeye)及本分支原有仿真。使用前请核对相机、吸盘安装和标签尺寸。
+
 ## 2026-12-09 新增 D405 实机视觉与手眼标定
 
 - 新增独立目录 [`d405_hardware_vision/`](d405_hardware_vision/README.md)，包含 RealSense D405 的 RGB-D 采集与深度对齐、AprilTag 36h11 ID 0 检测、深度平面姿态估计和抓取参考重建。

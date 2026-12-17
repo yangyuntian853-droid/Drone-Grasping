@@ -95,7 +95,45 @@ def depth_plane_pose(corners, depth, intrinsics, size, support, rgb_normals):
     return result
 
 
-def camera_tag(corners, depth, intrinsics, size, depth_support=None):
+def moving_tag_position(estimate, depth, intrinsics, support):
+    """Reduce far-range depth jitter using the observed tag normal and interior pixels."""
+    if depth <= .180 or support is None or len(support) < 24:
+        return estimate
+    normal = estimate[:3, 1]
+    ray = estimate[:3, 3] / depth
+    denominator = ray @ normal
+    if denominator <= .35:
+        return None
+    # Each point on the tag plane yields a centre depth. Correct for tilt before
+    # taking the median so uneven depth coverage cannot bias the centre downhill.
+    xy = (support[:, :2] - intrinsics[:2, 2]) / intrinsics.diagonal()[:2]
+    depths = support[:, 2] * (xy @ normal[:2] + normal[2]) / denominator
+    center = np.median(depths)
+    if (not np.isfinite(depths).all() or not .07 <= center <= .50
+            or abs(center - depth) > .009 or np.median(np.abs(depths - center)) > .005):
+        return None
+    # Fade back to the calibrated centre measurement before the contact checks.
+    weight = min(1., (depth - .180) / .070)
+    pose = estimate.copy()
+    pose[:3, 3] = ray * (depth + weight * (center - depth))
+    return pose
+
+
+def _agree_after_refinement(square, corners, intrinsics, rotations, positions, options):
+    """Near frontal views, both IPPE seeds can converge to the same RGB solution."""
+    solutions = [cv2.solvePnPRefineLM(square, corners, intrinsics, None,
+                                     rotations[j].copy(), positions[j].copy()) for j in options]
+    (r1, t1), (r2, t2) = solutions
+    if not all(np.isfinite(v).all() for v in (r1, t1, r2, t2)):
+        return False
+    relative = cv2.Rodrigues(r1)[0] @ cv2.Rodrigues(r2)[0].T
+    if np.linalg.norm(cv2.Rodrigues(relative)[0]) > np.deg2rad(1) or np.linalg.norm(t1 - t2) > .001:
+        return False
+    projected = cv2.projectPoints(square, r1, t1, intrinsics, None)[0].reshape(4, 2)
+    return np.max(np.linalg.norm(projected - corners.reshape(4, 2), axis=1)) <= .8
+
+
+def camera_tag(corners, depth, intrinsics, size, depth_support=None, *, refine_ambiguous=False):
     if corners is None or depth is None or not .07 <= depth <= .50:
         return None
     s = size / 2
@@ -119,25 +157,29 @@ def camera_tag(corners, depth, intrinsics, size, depth_support=None):
         if np.linalg.norm(cv2.Rodrigues(other @ first.T)[0]) > .12:
             if depth_support is None or len(depth_support) < 24:
                 return None
-            if .14 <= depth <= .35:
-                plane_pose = depth_plane_pose(corners, depth, intrinsics, size, depth_support,
-                                              [-first[:, 2], -other[:, 2]])
-                if plane_pose is not None:
-                    return plane_pose
             options = ranked[:2]
-            scores = depth_plane_scores([rotations[j] for j in options], [positions[j] for j in options],
-                                        depth_support, intrinsics)
-            winner, loser = np.argsort(scores)
-            if (scores[winner] > .004 or scores[loser] - scores[winner] < .0008
-                    or scores[winner] > .80 * scores[loser]):
-                return None
-            i = options[winner]
-            if errors[i, 0] > 2.6:
-                return None
-            rvec, position = rotations[i], positions[i]
+            # Avoid estimating tilt from noisy single-frame depth when both refined
+            # solutions agree. Still check the chosen slope against the depth data.
+            if not (refine_ambiguous and _agree_after_refinement(
+                    square, corners, intrinsics, rotations, positions, options)):
+                if .14 <= depth <= .35:
+                    plane_pose = depth_plane_pose(corners, depth, intrinsics, size, depth_support,
+                                                  [-first[:, 2], -other[:, 2]])
+                    if plane_pose is not None:
+                        return plane_pose
+                scores = depth_plane_scores([rotations[j] for j in options], [positions[j] for j in options],
+                                            depth_support, intrinsics)
+                winner, loser = np.argsort(scores)
+                if (scores[winner] > .004 or scores[loser] - scores[winner] < .0008
+                        or scores[winner] > .80 * scores[loser]):
+                    return None
+                i = options[winner]
+                if errors[i, 0] > 2.6:
+                    return None
+                rvec, position = rotations[i], positions[i]
             verify_depth = True
     rvec, position = cv2.solvePnPRefineLM(square, corners, intrinsics, None, rvec, position)
-    if verify_depth and depth_plane_scores([rvec], [position], depth_support, intrinsics)[0] > .004:
+    if verify_depth and not depth_plane_scores([rvec], [position], depth_support, intrinsics)[0] <= .004:
         return None
     z = position[2, 0]
     rotation = cv2.Rodrigues(rvec)[0] @ tag_axes
