@@ -25,6 +25,7 @@ const robotTcp = [...document.querySelectorAll("#tcp dd")];
 const suctionOutputs = ["do00", "do01"].map(id => document.getElementById(id));
 const pickStart = document.querySelector("#pick-start");
 const pickMode = document.querySelector("#pick-mode");
+if (new URLSearchParams(location.search).get("mode") === "intercept") pickMode.value = "intercept";
 const pickPlan = document.querySelector("#pick-plan");
 const pickPreposition = document.querySelector("#pick-preposition");
 const pickStop = document.querySelector("#pick-stop");
@@ -48,6 +49,9 @@ const pickMetrics = document.querySelector("#pick-metrics");
 const pickFields = {
   gap_mm: "#pick-gap", lateral_mm: "#pick-lateral", depth_mm: "#pick-depth", age_ms: "#pick-age",
   commands_sent: "#pick-commands", actual_shift_mm: "#pick-motion", target_speed_mm_s: "#pick-target-speed",
+  target_turn_deg_s: "#pick-target-turn", speed_limit_mm_s: "#pick-speed-limit", turn_limit_deg_s: "#pick-turn-limit",
+  ik_solves: "#pick-solves", servo_sends: "#pick-sends",
+  horizon_ms: "#pick-horizon",
 };
 const phases = {
   starting: "正在连接",
@@ -266,7 +270,9 @@ function showRobot(state) {
 function updateControls() {
   const grabbing = pick.active || pickPending;
   const demoMode = pickMode.value === "demo";
-  const movingMode = pickMode.value === "moving";
+  const intercept = pickMode.value === "intercept";
+  const movingMode = pickMode.value === "moving" || intercept;
+  document.getElementById("intercept-info").hidden = !intercept || (pick.active && pick.control_mode !== "intercept");
   const demonstrating = demo.active || demoPending;
   grabActions.hidden = demoMode;
   demoPane.hidden = !demoMode;
@@ -284,7 +290,9 @@ function updateControls() {
     || robotState.runtime !== "Stopped" || robotState.steady !== true;
   pickStart.disabled = pickPlan.disabled || robotState.operation !== "Manual"
     || suctionOutputs.some(output => robotState[output.id] !== false);
-  pickPlan.textContent = movingMode ? "检查跟随起点" : "检查预对位";
+  if (intercept) pickPlan.disabled = pickStart.disabled;
+  pickPlan.textContent = intercept ? "检查跟随路线" : movingMode ? "检查移动板路线" : "检查预对位";
+  pickStart.textContent = intercept ? "开始跟随（不开阀）" : "开始抓取";
   pickPreposition.hidden = movingMode;
   pickPreposition.textContent = pick.coarse_stage && pick.planned_mode === pickMode.value ? "移到中继点" : "移动到预对位";
   pickPreposition.disabled = movingMode || pickStart.disabled || pick.phase !== "planned" || pick.planned_mode !== pickMode.value;
@@ -313,6 +321,8 @@ function showDemo() {
 }
 
 function showPick() {
+  if (pick.active && pick.control_mode === "intercept") pickMode.value = "intercept";
+  if (pick.active && pickMode.value === "demo") pickMode.value = "intercept";
   updateControls();
   if (pickMode.value === "demo") {
     pickMetrics.hidden = pickNote.hidden = pickError.hidden = true;
@@ -321,7 +331,16 @@ function showPick() {
   }
   const labels = {
     offline: "抓取服务未连接", waiting: "正在预检并定位标签", tracking: "连续视觉对位与靠近",
-    moving_ready: "移动板跟随起点已通过检查", moving_recheck: "目标移出吸取窗口 · 正在重新定位",
+    intercept_ready: "仅跟随 · 初始悬停路线已通过检查",
+    intercept_align: "向悬停点对位 · 实时修正",
+    intercept_aim: "预测拦截 · 向预计悬停点移动",
+    intercept_track: "实时跟随 · 匹配板速并保持间隙",
+    intercept_done: "本轮跟随计时结束 · 已停稳",
+    moving_ready: "移动板路线初检通过", moving_recheck: "目标移出吸取窗口 · 正在重新定位",
+    moving_planning: "正在检查移动板预对位路线",
+    moving_prepositioning: "移动板低速预对位 · 持续监测板速与间隙",
+    moving_reacquire: "预对位已停稳 · 正在重新测量板速并检查精跟随路线",
+    moving_route_recheck: "横移接近本段边界 · 已停稳，正在复检下一段路线",
     planning: "正在检查候选视点和后续抓取路线",
     planned: pick.coarse_stage ? "找到中继观察位 · 等待执行" : "找到预对位点 · 等待执行",
     prepositioning: "低速移动到预对位点", prepositioned: "精抓起点已通过检查",
@@ -339,21 +358,31 @@ function showPick() {
     .map(output => output.id.toUpperCase());
   const idle = robotState.phase !== "live" || phase !== "live" ? "等待相机和控制柜上线"
     : enabled.length ? `${enabled.join("、")} 已开启，请先在示教器上确认并复位`
-      : pickStart.disabled ? "等待控制柜就绪并停稳" : "确认运动范围净空后，可开始单次抓取";
+      : pickStart.disabled ? "等待控制柜就绪并停稳" : pickMode.value === "intercept"
+        ? "请先检查跟随路线，确认现场净空后再启动" : "确认运动范围净空后，可开始单次抓取";
   const githubLabels = {
     APPROACH: "GitHub 粗接近", MATCH_SPEED: "GitHub 精跟随 · 匹配速度",
     VELOCITY_SYNCHRONIZED: "GitHub 速度已同步 · 核对位姿", SYNC_READY: "GitHub 同步就绪 · 等待停稳",
   };
   const trackingBoard = Number.isFinite(pick.target_speed_mm_s);
-  const label = pick.phase === "github_follow"
+  const differentMode = !pick.active && pick.phase !== "fault"
+    && ((pickMode.value === "intercept") !== pick.phase.startsWith("intercept_"))
+    && !["idle", "offline", "stopped"].includes(pick.phase);
+  const otherActive = pick.active && pickMode.value === "intercept" && pick.control_mode !== "intercept";
+  const label = otherActive ? "其他控制模式正在运行 · 请核对实机状态" : differentMode ? idle : pick.phase === "github_follow"
     ? (pick.actual_motion ? `实机已动 · ${githubLabels[pick.github_phase]}` : "指令已受理 · 等待实机位移")
-    : trackingBoard && !pick.capture_window ? "正在跟随移动板 · 等待低速吸取窗口" : labels[pick.phase] || idle;
+    : pick.phase === "tracking" && pick.follow_only ? "快速跟随 · 保持间隙，等待减速"
+    : pick.phase === "tracking" && trackingBoard && !pick.capture_window
+      ? "正在跟随移动板 · 等待低速吸取窗口" : labels[pick.phase] || idle;
   if (pickStatus.textContent !== label) pickStatus.textContent = label;
   const fixedMove = ["coarse_prepositioning", "fixed_prepositioning", "fixed_tracking", "returning"].includes(pick.phase);
-  const useWaypointDistance = fixedMove || pick.phase === "prepositioning";
+  const useWaypointDistance = fixedMove || ["prepositioning", "moving_prepositioning"].includes(pick.phase);
   const showServoFeedback = Number.isInteger(pick.commands_sent);
   const servoFeedbackOnly = showServoFeedback && pick.phase === "fault";
-  pickMetrics.hidden = !useWaypointDistance && !showServoFeedback && pick.phase !== "tracking";
+  const following = Number.isFinite(pick.horizon_ms);
+  pickMetrics.hidden = !useWaypointDistance && !showServoFeedback && pick.phase !== "tracking" && !following;
+  document.querySelector("#pick-gap-row dt").textContent = following ? "法向间隙" : "剩余距离";
+  document.getElementById("pick-horizon-row").hidden = !following;
   document.getElementById("pick-gap-row").hidden = servoFeedbackOnly;
   document.getElementById("pick-lateral-row").hidden = useWaypointDistance || servoFeedbackOnly;
   document.getElementById("pick-depth-row").hidden = fixedMove || servoFeedbackOnly;
@@ -361,18 +390,20 @@ function showPick() {
   document.getElementById("pick-commands-row").hidden = !showServoFeedback;
   document.getElementById("pick-motion-row").hidden = !showServoFeedback;
   document.getElementById("pick-target-speed-row").hidden = !trackingBoard;
+  document.getElementById("pick-target-turn-row").hidden = !trackingBoard;
+  document.getElementById("pick-cycles-row").hidden = !Number.isInteger(pick.ik_solves);
   for (const [metric, selector] of Object.entries(pickFields)) {
     const value = metric === "gap_mm" && useWaypointDistance ? pick.remaining_mm : pick[metric];
     document.querySelector(selector).textContent = value ?? "—";
   }
   const modeChanged = pick.phase === "planned" && pick.planned_mode !== pickMode.value;
-  const note = modeChanged ? "已切换控制模式，请重新检查预对位。" : (pick.note || "")
+  const note = differentMode ? "" : modeChanged ? "已切换控制模式，请重新检查预对位。" : (pick.note || "")
     + (pick.phase === "planned" && enabled.length ? `${enabled.join("、")} 已开启，请托稳工件并复位输出后再移动。` : "");
   if (pickNote.textContent !== note) pickNote.textContent = note;
   pickNote.hidden = !note;
   const failedMode = [...pickMode.options].find(option => option.value === pick.control_mode)?.textContent;
   const failedStage = pick.failed_stage === "github_follow" ? "ServoJ 悬停" : labels[pick.failed_stage];
-  const failure = [failedMode, failedStage, pick.error].filter(Boolean).join(" · ");
+  const failure = pick.error ? [failedMode, failedStage, pick.error].filter(Boolean).join(" · ") : "";
   const error = pickRequestError || failure || pick.hover_github_error || "";
   if (pickError.textContent !== error) pickError.textContent = error;
   pickError.hidden = !error;

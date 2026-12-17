@@ -25,19 +25,21 @@
         <div><h2 id="pick-title">控制模式</h2><p id="pick-status" class="device" role="status" aria-live="polite">正在连接监控服务</p></div>
         <div class="pick-actions">
           <select id="pick-mode" aria-label="机械臂控制模式" disabled>
+            <option value="intercept" selected>预测拦截＋实时跟随 · 不抓取</option>
             <option value="github">GitHub 跟随抓取 · 固定板</option>
             <option value="fixed">官方流程抓取 · MoveLine</option>
             <option value="moving">静抓动 · 移动板 ServoJ</option>
             <option value="demo">官方原版演示 · AuboSim</option>
           </select>
           <div class="pick-actions" id="grab-actions">
-            <button id="pick-plan" type="button" disabled>检查预对位</button>
-            <button id="pick-preposition" type="button" disabled>移动到预对位</button>
-            <button id="pick-start" type="button" disabled>开始抓取</button>
+            <button id="pick-plan" type="button" disabled>检查跟随路线</button>
+            <button id="pick-preposition" type="button" disabled hidden>移动到预对位</button>
+            <button id="pick-start" type="button" disabled>开始跟随（不开阀）</button>
             <button id="pick-stop" type="button" disabled>停止</button>
           </div>
         </div>
       </div>
+      <p id="intercept-info" class="device pick-note">仅悬停跟随 · 目标间隙 80 mm · 不开阀，不回位 · 单轮最多 38 秒，点「停止」可提前结束</p>
       <div id="demo-pane" hidden>
         <p class="device">在本机 AuboSim 中运行 SDK 原版点位和轨迹。</p>
         <div class="pick-actions">
@@ -57,9 +59,12 @@
         <div id="pick-lateral-row"><dt>横向偏差</dt><dd><span id="pick-lateral">—</span> mm</dd></div>
         <div id="pick-depth-row"><dt>标签深度</dt><dd><span id="pick-depth">—</span> mm</dd></div>
         <div id="pick-age-row"><dt>图像延迟</dt><dd><span id="pick-age">—</span> ms</dd></div>
+        <div id="pick-horizon-row" hidden><dt>预测提前量</dt><dd><span id="pick-horizon">—</span> ms</dd></div>
         <div id="pick-commands-row" hidden><dt>已受理指令</dt><dd id="pick-commands">—</dd></div>
         <div id="pick-motion-row" hidden><dt>实测末端位移</dt><dd><span id="pick-motion">—</span> mm</dd></div>
-        <div id="pick-target-speed-row" hidden><dt>标定板速度</dt><dd><span id="pick-target-speed">—</span> mm/s</dd></div>
+        <div id="pick-target-speed-row" hidden><dt>抓取点速度 / 上限</dt><dd><span id="pick-target-speed">—</span> / <span id="pick-speed-limit">—</span> mm/s</dd></div>
+        <div id="pick-target-turn-row" hidden><dt>板转速 / 上限</dt><dd><span id="pick-target-turn">—</span> / <span id="pick-turn-limit">—</span> °/s</dd></div>
+        <div id="pick-cycles-row" hidden><dt>逆解 / 伺服发送</dt><dd><span id="pick-solves">—</span> / <span id="pick-sends">—</span> 次</dd></div>
       </dl>
       <p id="pick-note" class="device pick-note" role="status" hidden></p>
       <p id="pick-error" class="notice pick-error" role="alert" hidden></p>

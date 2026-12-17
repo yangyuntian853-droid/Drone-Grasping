@@ -7,7 +7,8 @@ import numpy as np
 import pytest
 
 from capture_sim import pick_control as control
-from capture_sim.pick_vision import camera_tag, depth_plane_pose
+from capture_sim.pick_vision import camera_tag, depth_plane_pose, moving_tag_position
+from capture_sim.pick_vision import TagFrame
 
 
 class Cell:
@@ -33,7 +34,7 @@ class Cell:
         monkeypatch.setattr(control, "time", lambda: 1780000000 + self.now)
         monkeypatch.setattr(control, "sleep", self.wait)
         monkeypatch.setattr(control, "PickupCalibration", lambda *args: self.calibration)
-        monkeypatch.setattr(control, "PickObservations", lambda *args: self)
+        monkeypatch.setattr(control, "PickObservations", lambda *args, **kwargs: self)
 
     def wait(self, delay):
         self.now += max(0, delay)
@@ -154,7 +155,8 @@ class Cell:
         monkeypatch.setattr(control.AuboSdkMotion, "configured", lambda *_: sdk)
         monkeypatch.setattr(control.PickSession, "motion_feedback",
                             lambda _, holding=False: self.line_feedback(holding=holding)
-                            if mode in ("fixed", "github", "moving") and (feedback is None or holding) else feedback)
+                            if mode in ("fixed", "github", "moving", "intercept")
+                            and (feedback is None or holding) else feedback)
         session.run(action, mode)
         return session.state()
 
@@ -184,6 +186,419 @@ def moving_sample(cell, velocity):
     return sample
 
 
+@pytest.mark.parametrize("problem", ["missing", "old", "jumps"])
+def test_intercept_sampler_explains_rejected_frames(monkeypatch, problem):
+    cell = Cell(monkeypatch)
+    sample = moving_sample(cell, 0.)
+    cell.last_issue = "曝光时刻缺少可插值的法兰位姿"
+
+    def unreliable(servo):
+        actual, observation = sample(servo)
+        if problem == "missing":
+            return actual, None
+        if problem == "old":
+            return actual, (observation[0] - .2, *observation[1:])
+        observation[1][0, 3] = .025 * (round(cell.now / .025) % 2)
+        return actual, observation
+
+    cell.sample = unreliable
+    result = cell.run(monkeypatch, mode="intercept")
+    assert result["phase"] == "fault" and not cell.commands
+    assert {"missing": cell.last_issue, "old": "画面已过期", "jumps": "位姿跳变"}[problem] in result["error"]
+    assert "350 ms" in result["error"]
+
+
+def test_intercept_checks_hover_only_and_never_writes_io(monkeypatch):
+    cell = Cell(monkeypatch)
+    cell.position[2] = -.050
+    cell.sample = moving_sample(cell, .002)
+    result = cell.run(monkeypatch, mode="intercept", action="plan")
+    assert result["phase"] == "intercept_ready", result
+    assert [name for _, name, _ in cell.commands] == ["RobotAlgorithm.validatePath1"]
+    assert cell.commands[0][2][3][2] == pytest.approx(-.010)
+    guard = control.FollowOnlyServo(cell.rpc, "rob1", lambda: None)
+    with pytest.raises(RuntimeError, match="禁止写入"):
+        guard.command("IoControl.setStandardDigitalOutput", 0, True)
+    for action in ("preposition", "hover_plan", "hover_test"):
+        with pytest.raises(ValueError):
+            control.PickSession(None, None, "fake", "", "rob1", ".").action(action, "intercept")
+
+
+def test_intercept_rechecks_changed_hover_after_slow_preflight(monkeypatch):
+    cell = Cell(monkeypatch)
+    cell.position[2] = -.050
+    cell.sample = moving_sample(cell, .018)
+    check = control.Servo.check_joint_route
+    calls = []
+
+    def delayed(servo, start, hover, *args, **kwargs):
+        calls.append(hover[0, 3])
+        if len(calls) == 1:
+            cell.wait(.12)
+        return check(servo, start, hover, *args, **kwargs)
+
+    monkeypatch.setattr(control.Servo, "check_joint_route", delayed)
+    result = cell.run(monkeypatch, mode="intercept", action="plan")
+    assert result["phase"] == "intercept_ready", result
+    assert len(calls) == 2 and calls[1] > calls[0] + .006
+    assert all(name == "RobotAlgorithm.validatePath1" for _, name, _ in cell.commands)
+
+
+def test_intercept_forecasts_turns_without_advancing_exposure():
+    board = control.MovingBoard()
+    for stamp in np.linspace(0., .4, 8):
+        pose = np.eye(4)
+        pose[:3, :3] = cv2.Rodrigues(np.array([.1 * stamp, 0., 0.]))[0]
+        pose[0, 3] = .01 * stamp
+        board.update((stamp, pose, -pose[:3, 2], .18))
+    future, normal = board.forecast(.45, .5)
+    assert future[0, 3] == pytest.approx(.0095)
+    assert normal[1] == pytest.approx(np.sin(.095))
+    assert board.stamp == .4 and board.pose[0, 3] == pytest.approx(.004)
+    assert board.predict(2.)[0][0, 3] == pytest.approx(.005)
+    with pytest.raises(ValueError):
+        board.forecast(.45, .71)
+
+
+@pytest.mark.parametrize("withdraw", ["near", "j4", "shortened", "stale"])
+def test_follow_translation_ramps_and_discards_cached_boost(withdraw):
+    servo = control.FollowOnlyServo(None, "rob1", lambda: None)
+    servo.reference = np.zeros(6)
+    plan = control.MovingJointPlan()
+    actual = np.eye(4)
+    command = np.eye(4)
+    command[:3, :3] = cv2.Rodrigues(np.array([.01, 0., 0.]))[0]
+    command[0, 3] = .006
+    assert servo.extend_translation(actual, command, plan, .12, True) is command
+    plan.goal = np.zeros(6)
+    for tick in range(1, 7):
+        result = servo.extend_translation(actual, command, plan, .12, True)
+        assert result[0, 3] == pytest.approx(.006 * min(1.25, 1 + tick * .05))
+        assert np.array_equal(result[:3, :3], command[:3, :3])
+    sweep = command.copy()
+    sweep[0, 3] = .00825
+    assert servo.extend_translation(actual, sweep, plan, .080, True)[0, 3] == pytest.approx(.010)
+    plan.pending = True
+    if withdraw == "j4":
+        plan.goal[3] = .93 * control.IK_JOINT_CHANGE_LIMIT
+    if withdraw == "shortened":
+        plan.scale = .7
+    gap = .065 if withdraw == "near" else .080
+    assert servo.extend_translation(actual, command, plan, gap, withdraw != "stale") is command
+    assert not plan.pending and plan.goal is None
+
+
+def test_follow_translation_improves_alignment_and_tracking_without_changing_limits(monkeypatch):
+    def run(gain):
+        cell = Cell(monkeypatch)
+        cell.position[2], cell.position[0] = -.15, -.005
+        monkeypatch.setattr(control, "FOLLOW_TRANSLATION_GAIN", gain)
+        sample = moving_sample(cell, 0.)
+        session = control.PickSession(None, None, "fake", "", "rob1", ".")
+        aligned, errors = [], []
+
+        def sweep(servo):
+            actual, observation = sample(servo)
+            observation[1][0, 3] = .014 * np.sin(.55 * max(0., cell.now - 18.))
+            if session.state()["phase"] == "intercept_track":
+                aligned.append(cell.now)
+            if cell.now > 18.:
+                hover = control.HoverIntercept.hover(observation[1], observation[2])
+                errors.append(np.linalg.norm(actual[:3, 3] - hover[:3, 3]))
+            return actual, observation
+
+        cell.sample = sweep
+        initial = cell.position.copy()
+        result = cell.run(monkeypatch, mode="intercept", session=session)
+        assert result["phase"] == "intercept_done", result
+        commands = [args[0] for _, name, args in cell.commands if name == "MotionControl.servoJoint"]
+        values = np.array([initial] * 3 + commands)
+        assert np.max(np.abs(np.diff(values, axis=0))) <= control.IK_JOINT_CHANGE_LIMIT
+        for limit in (control.JOINT_SPEED_LIMIT, control.JOINT_ACCEL_LIMIT, control.JOINT_JERK_LIMIT):
+            values = np.diff(values, axis=0) / control.PERIOD
+            assert np.max(np.abs(values)) < limit
+        assert not any(name.startswith("IoControl.set") for _, name, _ in cell.commands)
+        return aligned[0], np.sqrt(np.mean(np.square(errors)))
+
+    gain = control.FOLLOW_TRANSLATION_GAIN
+    baseline_time, baseline_error = run(1.)
+    elapsed, error = run(gain)
+    assert elapsed < .9 * baseline_time
+    assert error < .9 * baseline_error
+
+
+def test_intercept_approaches_matches_and_follows_reversal(monkeypatch):
+    cell = Cell(monkeypatch)
+    cell.position[2] = -.045
+    sample = moving_sample(cell, .004)
+    history = []
+    session = control.PickSession(None, None, "fake", "", "rob1", ".")
+
+    def reverse(servo):
+        actual, observation = sample(servo)
+        observation[1][0, 3] = .004 * (6. - abs(cell.now - 6.))
+        history.append((cell.now, session.state(), actual[0, 3]))
+        return actual, observation
+
+    cell.sample = reverse
+    result = cell.run(monkeypatch, mode="intercept", session=session, cancel_at=11.)
+    assert result["phase"] == "stopped", result
+    assert {"intercept_align", "intercept_aim", "intercept_track"} <= {s["phase"] for _, s, _ in history}
+    assert any(s.get("horizon_ms", 0) > 0 for _, s, _ in history)
+    assert max(x for _, _, x in history) > .019 and cell.position[0] < .009
+    assert cell.position[2] == pytest.approx(-.010, abs=.003)
+    assert all(s.get("gap_mm", 80) >= 55 for _, s, _ in history)
+    assert cell.runtime == "Stopped" and not cell.servo_mode
+    assert not any(name.startswith("IoControl.set") for _, name, _ in cell.commands)
+
+
+@pytest.mark.parametrize("problem", ["stationary", "near", "valve", "lost", "drift", "fast", "route", "closing"])
+def test_intercept_limits_and_no_grasp(monkeypatch, problem):
+    cell = Cell(monkeypatch)
+    cell.position[2] = .020 if problem == "near" else -.020
+    cell.valves[1] = problem == "valve"
+    sample = moving_sample(cell, .04 if problem == "fast" else 0.)
+    if problem == "route":
+        monkeypatch.setattr(control.Servo, "path_result", lambda *_: -24)
+
+    def disturbed(servo):
+        actual, observation = sample(servo)
+        if cell.now > 1.:
+            if problem == "lost":
+                return actual, None
+            if problem == "drift":
+                observation[1][0, 3] += .046
+            if problem == "closing":
+                observation[1][2, 3] = actual[2, 3] + .054
+        return actual, observation
+
+    cell.sample = disturbed
+    result = cell.run(monkeypatch, mode="intercept")
+    if problem == "stationary":
+        assert result["phase"] == "intercept_done" and cell.now >= 38., result
+        assert cell.position[2] == pytest.approx(-.010, abs=.003)
+    else:
+        assert result["phase"] == "fault", result
+        assert {"near": "55 mm", "valve": "DO01", "lost": "过期", "drift": "对位范围",
+                "fast": "过快", "route": "-24", "closing": "55 mm"}[problem] in result["error"]
+    if problem in ("near", "valve", "fast", "route"):
+        assert not any(name == "RuntimeMachine.start" for _, name, _ in cell.commands)
+    assert not any(name.startswith("IoControl.set") or name == "MotionControl.moveLine"
+                   for _, name, _ in cell.commands)
+    assert cell.runtime == "Stopped" and not cell.servo_mode
+
+
+def test_moving_depth_corrects_tilt_with_asymmetric_coverage_and_outliers():
+    k = np.array([[390., 0., 320.], [0., 390., 240.], [0., 0., 1.]])
+    normal = np.array([.6, 0., .8])
+    ray = np.array([.15, 0., 1.])
+    raw = np.eye(4)
+    raw[:3, :3] = np.column_stack(([.8, 0., -.6], normal, [0., -1., 0.]))
+    raw[:3, 3] = .383 * ray
+    xy = np.column_stack((np.linspace(.09, .16, 90), np.linspace(-.05, .05, 90)))
+    depth = .377 * (ray @ normal) / (xy @ normal[:2] + normal[2])
+    support = np.column_stack((xy * 390 + k[:2, 2], depth))
+    support[:10, 2] += .025
+    result = moving_tag_position(raw, .383, k, support)
+    assert np.allclose(result[:3, 3], .377 * ray)
+    assert np.allclose(result[:3, :3], raw[:3, :3])
+    assert moving_tag_position(raw, .383, k, None) is raw
+    assert moving_tag_position(raw, .095, k, support) is raw
+    support[:, 2] += .025
+    assert moving_tag_position(raw, .383, k, support) is None
+
+
+def distant_moving_cell(monkeypatch, velocity=.002):
+    cell = Cell(monkeypatch)
+    cell.position[:3] = [-.0728, 0., -.3208]
+    cell.sample = moving_sample(cell, velocity)
+    return cell
+
+
+def test_moving_plan_far_is_read_only_and_reports_first_segment(monkeypatch):
+    cell = distant_moving_cell(monkeypatch)
+    result = cell.run(monkeypatch, mode="moving", action="plan")
+    assert result["phase"] == "moving_ready" and "低速预对位" in result["note"], result
+    assert cell.commands and all(method == "RobotAlgorithm.validatePath1" for _, method, _ in cell.commands)
+
+
+@pytest.mark.parametrize("gap, lateral", [(.2751, .0851), (.3908, .0728), (.125, .090)])
+def test_moving_waypoint_then_fresh_fine_route_and_contact(monkeypatch, gap, lateral):
+    cell = distant_moving_cell(monkeypatch)
+    cell.position[:3] = [-lateral, 0., .070 - gap]
+    result = cell.run(monkeypatch, mode="moving")
+    assert result["phase"] == "engaged", result
+    methods = [method for _, method, _ in cell.commands]
+    first, second = [i for i, name in enumerate(methods) if name == "RuntimeMachine.start"]
+    pause = methods.index("RuntimeMachine.stop")
+    assert "RobotAlgorithm.validatePath1" in methods[pause + 1:second]
+    assert cell.commands[second][0] - cell.commands[pause][0] >= .15
+    assert "MotionControl.moveLine" not in methods
+    assert methods.index("IoControl.setStandardDigitalOutput") > second
+    poses = np.array([args[0][:3] for _, method, args in cell.commands[first:pause]
+                      if method == "MotionControl.servoJoint"])
+    assert np.linalg.norm(np.diff(poses, axis=0), axis=1).max() <= .015 * control.PERIOD + 1e-9
+    assert np.max(poses[:, 2]) <= .070 - .045
+    assert np.linalg.norm(cell.position[:3] - [.002 * cell.now, 0., .070]) < control.CONTACT_POSITION_LIMIT
+    assert cell.valves == [True, True]
+
+
+@pytest.mark.parametrize("problem", ["loss", "fast", "drift", "recheck", "cancel"])
+def test_moving_waypoint_faults_before_fine_or_suction(monkeypatch, problem):
+    cell = distant_moving_cell(monkeypatch, velocity=.008 if problem == "drift" else .002)
+    sample = cell.sample
+
+    def observed(servo):
+        actual, obs = sample(servo)
+        if problem == "loss" and cell.now > 2.:
+            return actual, None
+        if problem == "fast":
+            obs[1][0, 3] += .040 * max(cell.now - 2., 0.)
+        if problem == "recheck" and cell.runtime == "Stopped" and cell.now > 2.:
+            return actual, None
+        return actual, obs
+
+    cell.sample = observed
+    result = cell.run(monkeypatch, mode="moving", cancel_at=2. if problem == "cancel" else None)
+    assert result["phase"] == ("stopped" if problem == "cancel" else "fault"), result
+    expected = {"loss": "过期", "fast": "过快", "drift": "本轮对位范围", "recheck": "新鲜"}
+    if problem != "cancel":
+        assert expected[problem] in result["error"], result
+    methods = [name for _, name, _ in cell.commands]
+    assert methods.count("RuntimeMachine.start") == 1 and "MotionControl.stopJoint" in methods
+    assert "IoControl.setStandardDigitalOutput" not in methods and not cell.servo_mode
+
+
+def test_moving_waypoint_rejected_by_controller_never_starts(monkeypatch):
+    cell = distant_moving_cell(monkeypatch)
+    original = cell.rpc
+    cell.rpc = lambda name, *args: -24 if name.endswith(".validatePath1") else original(name, *args)
+    result = cell.run(monkeypatch, mode="moving")
+    assert result["phase"] == "fault" and "-24" in result["error"], result
+    assert not cell.commands
+
+
+def test_moving_near_singular_route_reports_clearance_and_never_moves(monkeypatch):
+    cell = Cell(monkeypatch)
+    cell.position[:3] = [-.005, 0., .030]
+    cell.sample = moving_sample(cell, velocity=0.)
+    original = cell.rpc
+    cell.rpc = lambda name, *args: -24 if name.endswith(".validatePath1") else original(name, *args)
+    result = cell.run(monkeypatch, mode="moving")
+    assert result["phase"] == "fault" and "-24" in result["error"]
+    assert "奇异位形" in result["error"] and "40.0 mm" in result["error"]
+    assert "缩短" not in result["error"] and not cell.commands
+
+
+def test_moving_near_contact_still_rejects_a_sideways_start(monkeypatch):
+    cell = Cell(monkeypatch)
+    cell.position[:3] = [-.015, 0., .060]
+    result = cell.run(monkeypatch, mode="moving")
+    assert result["phase"] == "fault" and "近接触限制" in result["error"], result
+    assert not cell.commands
+
+
+def test_moving_fine_route_rejected_after_waypoint_does_not_chain_moves(monkeypatch):
+    cell = distant_moving_cell(monkeypatch)
+    original = cell.rpc
+
+    def reject_second_route(name, *args):
+        if name.endswith(".validatePath1") and cell.now > 2.:
+            return -24
+        return original(name, *args)
+
+    cell.rpc = reject_second_route
+    result = cell.run(monkeypatch, mode="moving")
+    assert result["phase"] == "fault" and "-24" in result["error"], result
+    assert result["failed_stage"] == "moving_reacquire"
+    assert sum(name == "RuntimeMachine.start" for _, name, _ in cell.commands) == 1
+    assert not any(cell.valves)
+
+
+def test_moving_slow_preflight_refits_before_servo(monkeypatch):
+    cell = distant_moving_cell(monkeypatch)
+    original = cell.rpc
+
+    def delayed(name, *args):
+        if name.endswith(".validatePath1"):
+            cell.wait(.090)
+        return original(name, *args)
+
+    cell.rpc = delayed
+    result = cell.run(monkeypatch, mode="moving")
+    assert result["phase"] == "engaged", result
+
+
+def test_moving_precheck_subdivides_sensitive_j3_but_rejects_a_branch_jump(monkeypatch):
+    cell = Cell(monkeypatch)
+    cell.sample = moving_sample(cell, velocity=0.)
+    original = cell.rpc
+    branch = False
+    queries = []
+
+    def rpc(name, *args):
+        if name.endswith(".inverseKinematics"):
+            pose = list(args[1])
+            queries.append(pose[2])
+            pose[2] = 20. * pose[2] + (.08 if branch and pose[2] > .010 else 0.)
+            return [pose, 0]
+        return original(name, *args)
+
+    cell.rpc = rpc
+    result = cell.run(monkeypatch, mode="moving", action="plan")
+    assert result["phase"] == "moving_ready", result
+    assert queries[1] > queries[2] > 0.
+    branch = True
+    result = cell.run(monkeypatch, mode="moving")
+    assert result["phase"] == "fault" and "J3 关节跳变" in result["error"]
+    assert "关节连续性预检" in result["error"]
+    assert all(method == "RobotAlgorithm.validatePath1" for _, method, _ in cell.commands)
+
+
+@pytest.mark.parametrize("sustained", [False, True])
+def test_moving_fine_plans_less_frequently_without_skipping_servo_ticks(monkeypatch, sustained):
+    cell = Cell(monkeypatch)
+    cell.position[2] = -.010
+    sample = moving_sample(cell, velocity=.002)
+    rpc = cell.rpc
+    ik_times = []
+
+    def seen(servo):
+        actual, obs = sample(servo)
+        t = cell.now
+        if not sustained:
+            obs[1][0, 3] = .002 * min(t, 1.15)
+        obs[1][0, 3] += .0008 * np.sin(42 * t) + .0004 * np.sin(13 * t)
+        obs[1][1, 3] += .0006 * np.sin(24 * t)
+        obs[1][2, 3] += .00045 * np.cos(38 * t)
+        obs[1][:3, :3] = cv2.Rodrigues(np.array([.003 * np.sin(31 * t), 0., 0.]))[0]
+        return actual, obs
+
+    def trace(name, *args):
+        if name.endswith("inverseKinematics") and cell.runtime == "Running":
+            ik_times.append(cell.now)
+        return rpc(name, *args)
+
+    cell.sample, cell.rpc = seen, trace
+    result = cell.run(monkeypatch, mode="moving")
+    if sustained:
+        # With simultaneous drift and noise the velocity repeatedly leaves the
+        # suction window. Filtering the command must not override that guard.
+        assert result["phase"] == "fault" and "本轮对位范围" in result["error"], result
+        assert not any(name.endswith("setStandardDigitalOutput") for _, name, _ in cell.commands)
+    else:
+        assert result["phase"] == "engaged", result
+    points = [(t, args[0]) for t, name, args in cell.commands if name.endswith("servoJoint")]
+    times, poses = map(np.asarray, zip(*points))
+    assert np.allclose(np.diff(times), control.PERIOD)
+    assert len(points) / 2 <= len(ik_times) < .60 * len(points)
+    assert max(np.diff(ik_times)) <= control.MOVING_PLAN_PERIOD + 1e-9
+    # Wrist oscillation on this synthetic trace previously gave RMS jerk 0.624.
+    jerk = np.diff(poses, n=3, axis=0) / control.PERIOD**3
+    assert np.sqrt(np.mean(jerk[:, 3]**2)) < .30
+    assert np.abs(jerk).max() <= control.JOINT_JERK_LIMIT
+
+
 def test_moving_board_can_be_grasped_while_still_translating_slowly(monkeypatch):
     cell = Cell(monkeypatch)
     cell.position[:3] = [-.012, 0., .008]
@@ -203,6 +618,106 @@ def test_moving_board_can_be_grasped_while_still_translating_slowly(monkeypatch)
     setpoints = [args[0] for _, method, args in cell.commands if method == "MotionControl.servoJoint"]
     assert len(setpoints) > 60 and setpoints[-1][0] - setpoints[0][0] > .015
     assert cell.valves == [True, True]
+
+
+@pytest.mark.parametrize("sweep_until", [1.15, 2.40])
+def test_fast_lateral_follow_waits_for_slowdown_then_picks(monkeypatch, sweep_until):
+    cell = Cell(monkeypatch)
+    cell.position[2] = -.015
+    session = control.PickSession(None, None, "fake", "", "rob1", ".")
+    original = session.publish
+    fast = []
+
+    def publish(phase, **metrics):
+        if phase == "tracking" and metrics["follow_only"]:
+            fast.append((cell.now, cell.position.copy(), metrics))
+        original(phase, **metrics)
+
+    session.publish = publish
+    sample = moving_sample(cell, velocity=.030)
+
+    def sweep(servo):
+        actual, obs = sample(servo)
+        obs[1][0, 3] = .030 * min(cell.now, sweep_until)
+        return actual, obs
+
+    cell.sample = sweep
+    result = cell.run(monkeypatch, mode="moving", session=session)
+    assert result["phase"] == "engaged", result
+    assert len(fast) > 10 and fast[-1][1][0] - fast[0][1][0] > .012
+    assert all(m["speed_limit_mm_s"] == 35 and m["turn_limit_deg_s"] == 12
+               and not m["capture_window"] and pose[2] < .070 - .045 for _, pose, m in fast)
+    assert np.linalg.norm(cell.position[:3] - [.030 * sweep_until, 0., .070]) < control.CONTACT_POSITION_LIMIT
+    assert all(t > sweep_until for t, name, _ in cell.commands if name == "IoControl.setStandardDigitalOutput")
+    if sweep_until > 2.:
+        methods = [name for _, name, _ in cell.commands]
+        assert methods.count("RuntimeMachine.start") == 2
+        stop = methods.index("RuntimeMachine.stop")
+        assert "RobotAlgorithm.validatePath1" in methods[stop:methods.index("RuntimeMachine.start", stop)]
+
+
+@pytest.mark.parametrize("fault", ["blocked", "unbounded", "overspeed"])
+def test_fast_follow_faults_cannot_trigger_suction(monkeypatch, fault):
+    cell = Cell(monkeypatch)
+    cell.position[2] = -.020
+    original = cell.rpc
+    sample = moving_sample(cell, velocity=.030)
+
+    def rpc(name, *args):
+        if fault == "blocked" and name.endswith("validatePath1") and cell.now > 1.:
+            return -24
+        return original(name, *args)
+
+    def sweep(servo):
+        actual, obs = sample(servo)
+        if fault == "overspeed":
+            obs[1][0, 3] += .025 * max(0., cell.now - .6)
+        return actual, obs
+
+    cell.rpc, cell.sample = rpc, sweep
+    result = cell.run(monkeypatch, mode="moving")
+    expected = {"blocked": "-24", "unbounded": "本轮对位范围", "overspeed": "35 mm/s"}
+    assert result["phase"] == "fault" and expected[fault] in result["error"], result
+    methods = [name for _, name, _ in cell.commands]
+    assert methods.count("RuntimeMachine.start") == (2 if fault == "unbounded" else 1)
+    assert "IoControl.setStandardDigitalOutput" not in methods and not cell.servo_mode
+
+
+@pytest.mark.parametrize("gap, lateral, normal, turn, expected", [
+    (.08, .032, 0., 0., None), (.08, 0., 0., 10., None),
+    (.08, .040, 0., 0., "35 mm/s"), (.08, 0., 0., 14., "12°/s"),
+    (.025, .024, 0., 0., "20 mm/s"), (.025, 0., 0., 10., "8°/s"),
+    (.08, 0., .025, 0., "法向移动过快"),
+])
+def test_speed_limits_depend_on_clearance_and_direction(monkeypatch, gap, lateral, normal, turn, expected):
+    cell = Cell(monkeypatch)
+    cell.position[2] = .070 - gap
+    sample = moving_sample(cell, velocity=lateral)
+
+    def motion(servo):
+        actual, obs = sample(servo)
+        obs[1][2, 3] += normal * cell.now
+        obs[1][:3, :3] = cv2.Rodrigues(np.array([0., 0., np.deg2rad(turn) * cell.now]))[0]
+        return actual, obs
+
+    cell.sample = motion
+    result = cell.run(monkeypatch, mode="moving", action="plan")
+    if expected:
+        assert result["phase"] == "fault" and expected in result["error"], result
+    else:
+        assert result["phase"] == "moving_ready", result
+    assert all(method == "RobotAlgorithm.validatePath1" for _, method, _ in cell.commands)
+
+
+def test_motion_fit_reduces_a_single_depth_spike_without_enabling_contact():
+    moving = control.MovingBoard()
+    for i in range(10):
+        pose = np.eye(4)
+        pose[0, 3] = .025 * i * .06 + (.010 if i == 9 else 0.)
+        assert moving.update((i * .06, pose, np.array([0., 0., -1.]), .210))
+    assert moving.raw_velocity[0] > .035
+    assert .025 <= moving.speed < .035 and moving.follow_only
+    assert moving.position_error > .004 and not moving.capture_window
 
 
 def test_moving_board_keeps_standoff_outside_the_capture_speed(monkeypatch):
@@ -493,6 +1008,69 @@ def test_smoothed_joint_step_does_not_overshoot_and_respects_command_limits(rate
     assert np.max(np.abs(jerks)) < control.JOINT_JERK_LIMIT
 
 
+def test_follow_only_impulse_bounds_for_all_accepted_joint_leads():
+    # With goal = position + lead, the tracker from lead to each of the
+    # three finite differences is linear and time invariant. For a bounded
+    # lead sequence, the absolute impulse response sum bounds every output.
+    servo = control.FollowOnlyServo(None, "rob1", lambda: None)
+    q = v = a = 0.
+    samples = [q, q, q]
+    for tick in range(int(np.ceil(38. / control.PERIOD)) + 1):
+        lead = control.IK_JOINT_CHANGE_LIMIT if not tick else 0.
+        q, v, a = control.joint_reference_step(q + lead, q, v, a, control.PERIOD, rate=servo.reference_rate)
+        samples.append(q)
+    for limit in (control.JOINT_SPEED_LIMIT, control.JOINT_ACCEL_LIMIT, control.JOINT_JERK_LIMIT):
+        samples = np.diff(samples) / control.PERIOD
+        assert np.sum(np.abs(samples)) < .9 * limit
+
+
+def test_follow_only_reverses_j4_with_real_plan_cache_and_no_acceleration_retry(monkeypatch):
+    cell = Cell(monkeypatch)
+
+    def rpc(name, *args):
+        if name.endswith("inverseKinematics"):
+            # A 6 mm command maps to 0.030 rad of J4, well inside the IK limit.
+            return [[0., 0., 0., 5. * args[1][0], 0., 0.], 0]
+        return cell.rpc(name, *args)
+
+    servo = control.FollowOnlyServo(rpc, "rob1", lambda: None)
+    plan = control.MovingJointPlan()
+    servo.open()
+    try:
+        for direction in [1.] * 36 + [-1.] * 36 + [1., -1.] * 20:
+            actual = np.eye(4)
+            actual[0, 3] = cell.position[3] / 5.
+            target = actual.copy()
+            target[0, 3] += direction * .006
+            scale = servo.send(target, cell.now + .05, actual=actual, plan=plan,
+                               phase=("intercept_align", True), stamp=control.time() - .020)
+            assert scale == 1.
+            cell.wait(control.PERIOD)
+    finally:
+        servo.close()
+    angles = [args[0][3] for _, method, args in cell.commands if method == "MotionControl.servoJoint"]
+    assert len(angles) == plan.sends == 112 and plan.solves < plan.sends
+    assert angles[35] > .06 and angles[71] < angles[35] - .06
+    values = np.r_[0., 0., 0., angles]
+    for limit in (control.JOINT_SPEED_LIMIT, control.JOINT_ACCEL_LIMIT, control.JOINT_JERK_LIMIT):
+        values = np.diff(values) / control.PERIOD
+        assert np.max(np.abs(values)) < limit
+    assert not any(name.startswith("IoControl.set") for _, name, _ in cell.commands)
+
+
+def test_follow_only_still_rejects_invalid_acceleration_state(monkeypatch):
+    cell = Cell(monkeypatch)
+    servo = control.FollowOnlyServo(cell.rpc, "rob1", lambda: None)
+    servo.open()
+    try:
+        servo.sent_velocity[3] = .06
+        with pytest.raises(control.JointTargetRejected, match="J4 .*加速度超限.*0.65 rad/s²"):
+            servo.send(np.eye(4), cell.now + .05, actual=np.eye(4))
+    finally:
+        servo.close()
+    assert not any(name == "MotionControl.servoJoint" for _, name, _ in cell.commands)
+
+
 def test_github_joint_speed_respects_each_active_controller_limit(monkeypatch):
     cell = Cell(monkeypatch)
 
@@ -561,6 +1139,63 @@ def test_servo_retries_a_shorter_cartesian_step_without_relaxing_joint_limits(up
     assert servo.send(pose, control.monotonic() + 1., actual=np.eye(4)) == expected_scale
     assert attempts == pytest.approx([.08, .04] if expected_scale == .5 else [.08, .04, .02])
     assert len(sent) == 1 and 0 < sent[0][1] < upper
+
+
+def test_moving_plan_reduces_lead_after_large_j3_and_rechecks_feedback(monkeypatch):
+    cell = Cell(monkeypatch)
+    queries = []
+
+    def rpc(name, *args):
+        if name.endswith("inverseKinematics"):
+            queries.append(args[1][2])
+            return [[0., 0., args[1][2] * 38., 0., 0., 0.], 0]
+        return cell.rpc(name, *args)
+
+    servo = control.Servo(rpc, "rob1", lambda: None)
+    servo.open()
+    plan = control.MovingJointPlan()
+    pose = np.eye(4)
+    pose[2, 3] = .006
+
+    def send():
+        # This mock maps metres to J3 radians at a gain of 38. Undo it for FK.
+        actual = np.eye(4)
+        actual[2, 3] = cell.position[2] / 38.
+        return servo.send(pose, cell.now + .05, actual=actual,
+                          plan=plan, phase="follow", stamp=control.time() - .025)
+
+    try:
+        assert send() < .25
+        assert len(queries) == 2 and plan.scale < .25
+        assert abs(plan.goal[2]) < control.IK_JOINT_CHANGE_LIMIT
+        cell.wait(control.PERIOD)
+        send()
+        assert len(queries) == 2 and plan.sends == 2
+        cell.wait(control.PERIOD)
+        send()
+        assert queries[-1] < .002 and plan.sends == 3
+        cell.wait(control.PERIOD)
+        cell.position[2] += .040
+        with pytest.raises(RuntimeError, match="关节反馈偏离"):
+            send()
+        assert plan.sends == 3
+    finally:
+        servo.close()
+
+
+def test_moving_plan_ignores_old_goal_on_phase_change_or_stale_sample(monkeypatch):
+    cell = Cell(monkeypatch)
+    plan = control.MovingJointPlan()
+    command = np.eye(4)
+    plan.commit(np.zeros(6), command, "approach", control.time() - .025, 1., cell.now)
+    cell.wait(control.PERIOD)
+    assert plan.reusable(command, "approach", control.time())
+    assert not plan.reusable(command, "hold", control.time())
+    shifted = command.copy()
+    shifted[1, 3] += .004
+    assert not plan.reusable(shifted, "approach", control.time())
+    plan.stamp = control.time() - .165
+    assert not plan.reusable(command, "approach", control.time())
 
 
 def test_ik_retry_never_sends_a_late_setpoint(monkeypatch):
@@ -1211,6 +1846,46 @@ def test_marker_interior_depth_disambiguates_two_planar_poses():
     pose = camera_tag(corners, position[2], k, .060, support)
     assert pose is not None
     assert np.allclose(pose[:3, 3], position, atol=.0003)
+
+
+def test_intercept_uses_common_refined_pose_despite_noisy_depth_tilt():
+    # Near-frontal 60 mm marker around 34 cm. The raw IPPE normals disagree.
+    k = np.array([[391.51, 0., 311.84], [0., 390.47, 241.62], [0., 0., 1.]])
+    corners = np.array([[302.36, 163.98], [371.62, 163.48], [371.39, 233.23], [302.63, 233.28]])
+    uv = np.array([(x, y) for x in np.linspace(314., 360., 13) for y in np.linspace(175., 222., 13)])
+    normals = []
+    for tilt in [-.00007, .00007]:
+        support = np.column_stack((uv, .339 + (uv[:, 0] - 337) * tilt))
+        pose = camera_tag(corners, .339, k, .060, support, refine_ambiguous=True)
+        assert pose is not None
+        normals.append(pose[:3, 1])
+    assert np.linalg.norm(normals[0] - normals[1]) < .001
+    assert camera_tag(corners, .339, k, .060, None, refine_ambiguous=True) is None
+    support[:, 2] += np.where(np.arange(len(uv)) % 2, .015, -.015)
+    assert camera_tag(corners, .339, k, .060, support, refine_ambiguous=True) is None
+
+
+@pytest.mark.parametrize("delay,visible,valid", [(.017, True, True), (.050, True, False), (.017, False, False)])
+def test_intercept_fallback_requires_unused_recent_frame_and_visible_tag(monkeypatch, delay, visible, valid):
+    now = 125.
+    monkeypatch.setattr(control, "time", lambda: now)
+    k = np.array([[390., 0., 310.], [0., 390., 242.], [0., 0., 1.]])
+    corners = np.array([[265.82, 211.415], [378.484, 209.638], [381.612, 323.293], [267.951, 325.32]])
+    uv = np.array([(x, y) for x in np.linspace(290., 350., 10) for y in np.linspace(240., 300., 10)])
+    support = np.column_stack((uv, np.full(len(uv), .206)))
+    frames = [TagFrame(now - .01, "cam", k, corners if visible else None, .206),
+              TagFrame(now - .01 - delay, "cam", k, corners, .206, support)]
+    preview = SimpleNamespace(tag_before=lambda t: next((f for f in frames if f.stamp <= t), None))
+    calibration = SimpleNamespace(serial="cam", tag_to_pick=lambda *_: np.eye(4), flange_camera=np.eye(4), size=.06)
+    feedback = SimpleNamespace(snapshot=lambda: SimpleNamespace(flange=np.eye(4), stamp=now),
+                               flange_at=lambda stamp: np.eye(4))
+    images = control.PickObservations(preview, calibration, moving=True, follow_only=True)
+    servo = SimpleNamespace(feedback=feedback)
+    observation = images.sample(servo)[1]
+    assert (observation is not None) == valid
+    if valid:
+        assert observation[0] == frames[1].stamp
+    assert images.sample(servo)[1] is None
 
 
 def test_depth_plane_pose_checks_metric_marker_geometry():
