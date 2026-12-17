@@ -20,8 +20,8 @@ from .aubo_sdk import AuboSdkMotion
 from .d405 import WIDTH, HEIGHT
 from .github_follow import FINE_ENTRY_DISTANCE, GithubFollow
 from .handeye import FlangePoseBuffer
-from .moving_board import MAX_BOARD_SPEED, MAX_BOARD_TURN_SPEED, MovingBoard
-from .pick_vision import PickupCalibration, camera_tag
+from .moving_board import APPROACH_SPEED, APPROACH_TURN_SPEED, FAST_FOLLOW_GAP, HoverIntercept, MovingBoard
+from .pick_vision import PickupCalibration, camera_tag, moving_tag_position
 from .vision import TagCamera
 
 
@@ -37,10 +37,17 @@ CONTACT_DEPTH_LIMIT = .007
 CONTACT_POSITION_LIMIT = .004
 CONTACT_ANGLE_LIMIT = radians(3)
 MOVING_HOLD_GAP = .012
+MOVING_CAPTURE_DWELL = .18
 FIXED_SUCTION_GAP = .005
 FIXED_SUCTION_LATERAL = .004
 FIXED_SUCTION_ANGLE = radians(4)
 JOINT_REFERENCE_RATE = 8.  # s^-1, critically damped joint trajectory reference
+# At 60 ms and |goal - reference| <= .045 rad the follow-only filter's
+# worst-case discrete acceleration and jerk stay below .58 and 8.1, even
+# with alternating IK leads. See the impulse-response regression test.
+FOLLOW_REFERENCE_RATE = 5.3
+FOLLOW_TRANSLATION_GAIN = 1.25
+FOLLOW_MAX_LEAD = .010  # metres, including board-velocity feedforward
 JOINT_SPEED_LIMIT = .20
 JOINT_ACCEL_LIMIT = .65
 JOINT_JERK_LIMIT = 11.
@@ -51,6 +58,9 @@ GITHUB_JOINT_REFERENCE_RATE = 8.3
 GITHUB_SPEED = .015
 GITHUB_ANGULAR_SPEED = .09
 GITHUB_LOOKAHEAD = .20
+MOVING_PLAN_PERIOD = 2 * PERIOD
+MOVING_STEP = GITHUB_SPEED * GITHUB_LOOKAHEAD
+MOVING_TURN = GITHUB_ANGULAR_SPEED * GITHUB_LOOKAHEAD
 SETTLE_SPEED = .012
 SETTLE_TIME = .15
 LINE_ACCELERATION = .025
@@ -119,6 +129,18 @@ def pose_between(start, goal, fraction):
 def smooth_progress(fraction):
     """Quintic time law with zero velocity and acceleration at both ends."""
     return fraction**3 * (10. + fraction * (-15. + 6. * fraction))
+
+
+def ramp_progress(elapsed, duration, ramp):
+    """Integrate a smoothstep velocity ramp, cruise, and a symmetric deceleration."""
+    t = min(elapsed, duration - elapsed)
+    if t < ramp:
+        u = t / ramp
+        distance = ramp * u**3 * (1. - .5 * u)
+    else:
+        distance = t - .5 * ramp
+    fraction = distance / (duration - ramp)
+    return fraction if elapsed <= duration / 2 else 1. - fraction
 
 
 def joint_reference_step(goal, position, velocity, acceleration, dt, *, rate=JOINT_REFERENCE_RATE):
@@ -228,7 +250,8 @@ class Approach:
         gap = float(delta @ normal)
         return gap, delta - gap * normal, rotation_error(target, actual)
 
-    def step(self, actual, target, normal, dt, *, min_gap=0., board_velocity=None, board_omega=None):
+    def step(self, actual, target, normal, dt, *, min_gap=0., board_velocity=None, board_omega=None,
+             intercept_time=0.):
         gap, lateral, rotation = self.errors(actual, target, normal)
         slip, angle = np.linalg.norm(lateral), np.linalg.norm(rotation)
         # More position/orientation error requires more normal clearance.
@@ -238,17 +261,41 @@ class Approach:
                                -(.004 + .021 * np.clip((gap - .012) / .045, 0, 1)), .012)
         desired = normal * normal_speed - 3.5 * lateral
         angular_speed = 3.5 * rotation
-        if board_velocity is not None:
+        if intercept_time:
+            # The future point already includes board motion. Do not add feedforward twice.
+            desired = normal * np.clip((offset - gap) / intercept_time, -.025, .012) - lateral / intercept_time
+            angular_speed = rotation / intercept_time
+        elif board_velocity is not None:
             desired += board_velocity
             angular_speed += board_omega
         desired = limited(desired, .025)
+        angular_speed = limited(angular_speed, .14)
+        # Filter only the motion request. Raw observations still drive all stop
+        # and suction checks every servo tick.
+        if board_velocity is not None:
+            # Preserve response to a sustained sweep, damp small visual corrections more.
+            gain = 1. - exp(-dt / (.055 if np.linalg.norm(board_velocity) > APPROACH_SPEED else .125))
+            desired = self.velocity + gain * (desired - self.velocity)
+            angular_speed = self.omega + gain * (angular_speed - self.omega)
         self.velocity += limited(desired - self.velocity, .10 * dt)
-        self.omega += limited(limited(angular_speed, .14) - self.omega, .65 * dt)
+        self.omega += limited(angular_speed - self.omega, .65 * dt)
         command = actual.copy()
         # Lead compensates for the lag of the smooth joint reference.
         lead = .33
-        command[:3, 3] += self.velocity * lead
-        command[:3, :3] = cv2.Rodrigues(self.omega * lead)[0] @ actual[:3, :3]
+        advance, turn = self.velocity * lead, self.omega * lead
+        if board_velocity is not None:
+            # Use the fixed-board lookahead for approach and wrist correction.
+            # A translating board needs more lead only along its measured sweep.
+            tangent = board_velocity - normal * (board_velocity @ normal)
+            direction = tangent / max(np.linalg.norm(tangent), 1e-9)
+            sweep = direction * np.clip(advance @ direction, 0., np.linalg.norm(tangent) * lead)
+            # Keep the smaller limit for near alignment. Farther out permit
+            # two nominal steps, subject to the per-axis budget in Servo.send.
+            lead_limit = MOVING_STEP * (1. + np.clip((gap - .020) / .040, 0., 1.))
+            advance = sweep + limited(advance - sweep, lead_limit)
+            turn = limited(turn, MOVING_TURN)
+        command[:3, 3] += advance
+        command[:3, :3] = cv2.Rodrigues(turn)[0] @ actual[:3, :3]
         return command, gap, float(slip), float(angle)
 
 
@@ -268,16 +315,21 @@ class CaptureWindowLost(RuntimeError):
     """The target moved during final visual verification, before any suction output was written."""
 
 
+class RecheckFollowRoute(Exception):
+    """A sustained lateral sweep is approaching the checked tracking boundary."""
+
+
 class JointTargetRejected(RuntimeError):
-    def __init__(self, message, joint=None):
+    def __init__(self, message, joint=None, change=None):
         super().__init__(message)
         self.joint = joint
+        self.change = change
 
 
 class PathRejected(RuntimeError):
     def __init__(self, segment, code):
         self.code = code
-        reason = "，可能经过奇异构型" if code == -24 else ""
+        reason = "，控制柜判定路径经过奇异位形" if code == -24 else ""
         super().__init__(f"控制柜拒绝{segment}，路径检查返回 {code}{reason}。")
 
 
@@ -288,15 +340,42 @@ def six(result, label):
     return vector
 
 
+class MovingJointPlan:
+    """One checked IK goal spans at most two servo ticks. Never replay a sent point."""
+
+    def __init__(self):
+        self.goal = None
+        self.pending = False
+        self.scale = 1.
+        self.solves = self.sends = 0
+
+    def reusable(self, command, phase, stamp):
+        return (self.pending and phase == self.phase and stamp >= self.stamp
+                and 0 <= time() - self.stamp < MAX_FRAME_AGE - .010
+                and monotonic() - self.planned_at < MOVING_PLAN_PERIOD
+                and np.linalg.norm(command[:3, 3] - self.command[:3, 3]) < .6 * MOVING_STEP
+                and np.linalg.norm(rotation_error(command, self.command)) < .6 * MOVING_TURN)
+
+    def commit(self, goal, command, phase, stamp, scale, planned_at):
+        self.goal, self.command, self.phase = goal, command, phase
+        self.stamp, self.planned_at = stamp, planned_at
+        self.pending = True
+        # Keep a successful reduction instead of retrying the full lead every tick.
+        self.scale = min(1., scale * 1.08)
+
+
 class Servo:
     """Use the same continuous ServoJ/IK interface as the GitHub AUBO controller."""
+
+    reference_rate = JOINT_REFERENCE_RATE
 
     def __init__(self, rpc, robot, cancelled, feedback_factory=None, sdk_factory=None, *, github=False):
         self.rpc, self.robot, self.cancelled = rpc, robot, cancelled
         self.feedback_factory, self.feedback = feedback_factory, None
         self.sdk_factory, self.sdk = sdk_factory, None
         self.github = github
-        self.reference_rate = GITHUB_JOINT_REFERENCE_RATE if github else JOINT_REFERENCE_RATE
+        if github:
+            self.reference_rate = GITHUB_JOINT_REFERENCE_RATE
         self.joint_speed_limit = JOINT_SPEED_LIMIT
         self.runtime = self.moving = False
         self.servo_api = None
@@ -480,14 +559,21 @@ class Servo:
         # Express a wrapped solution on the current joint turn before applying real limits.
         goal = reference + (goal - reference + np.pi) % (2 * np.pi) - np.pi
         self.check_joint_limits(goal, "逆解")
+        self.check_joint_change(reference, goal)
+        return goal
+
+    @staticmethod
+    def check_joint_change(reference, goal):
         change = np.abs(goal - reference)
         i = int(np.argmax(change))
         if change[i] > IK_JOINT_CHANGE_LIMIT:
             raise JointTargetRejected(f"J{i + 1} 关节跳变 {degrees(change[i]):.2f}°，"
-                                      f"单周期上限 {degrees(IK_JOINT_CHANGE_LIMIT):.2f}°。", i + 1)
-        return goal
+                                      f"单周期上限 {degrees(IK_JOINT_CHANGE_LIMIT):.2f}°。", i + 1, change[i])
 
     def check_github_joint_route(self, start, hover):
+        self.check_joint_route(start, hover, "GitHub 悬停")
+
+    def check_joint_route(self, start, hover, label, *, subdivisions=0):
         self.minimum = six(self.read("RobotConfig.getLimitJointMinPositions"), "关节下限")
         self.maximum = six(self.read("RobotConfig.getLimitJointMaxPositions"), "关节上限")
         joints = six(self.read("RobotState.getJointPositions"), "关节反馈")
@@ -495,17 +581,23 @@ class Servo:
         turn = np.linalg.norm(rotation_error(hover, start))
         segments = max(1, int(np.ceil(max(length / (GITHUB_SPEED * GITHUB_LOOKAHEAD),
                                           turn / (GITHUB_ANGULAR_SPEED * GITHUB_LOOKAHEAD)))))
-        for index in range(segments + 1):
+        def advance(seed, previous, fraction, remaining):
             self.cancelled()
-            fraction = index / segments
             try:
-                joints = self.inverse_step(joints, pose_between(start, hover, fraction))
+                return self.inverse_step(seed, pose_between(start, hover, fraction))
             except JointTargetRejected as error:
-                raise JointTargetRejected(f"GitHub 悬停路线在 {fraction:.0%} 处未通过关节连续性预检。{error}"
-                                          " 请调整起点，或单独检查固定板 MoveLine 路线。", error.joint) from error
+                if remaining and error.change is not None and fraction > previous:
+                    middle = (previous + fraction) * .5
+                    halfway = advance(seed, previous, middle, remaining - 1)
+                    return advance(halfway, middle, fraction, remaining - 1)
+                raise JointTargetRejected(f"{label}路线在 {fraction:.0%} 处未通过关节连续性预检。{error}"
+                                          " 请调整起点或减小腕部转角。", error.joint) from error
 
-    def joint_step(self, matrix):
-        goal = self.inverse_step(self.reference, matrix)
+        for index in range(segments + 1):
+            joints = advance(joints, max(0, index - 1) / segments, index / segments, subdivisions)
+
+    def joint_step(self, goal):
+        self.check_joint_change(self.reference, goal)
         reference, velocity, acceleration = joint_reference_step(goal, self.reference, self.joint_velocity,
                                                                  self.joint_acceleration, PERIOD,
                                                                  rate=self.reference_rate)
@@ -519,10 +611,13 @@ class Servo:
             ratio = np.abs(values) / limit
             i = int(np.argmax(ratio))
             if ratio[i] > 1.:
-                raise JointTargetRejected(f"J{i + 1} 伺服设定点的{label}超限。", i + 1)
+                bound = float(np.broadcast_to(limit, values.shape)[i])
+                unit = {"速度": "rad/s", "加速度": "rad/s²", "加加速度": "rad/s³"}[label]
+                raise JointTargetRejected(
+                    f"J{i + 1} 伺服设定点的{label}超限，{abs(values[i]):.4f} > {bound:g} {unit}。", i + 1)
         return reference, velocity, acceleration, sent_velocity, sent_acceleration
 
-    def send(self, matrix, deadline, *, actual=None):
+    def send(self, matrix, deadline, *, actual=None, plan=None, phase=None, stamp=None):
         if self.feedback is None:
             joints = six(self.read("RobotState.getJointPositions"), "关节反馈")
         else:
@@ -532,18 +627,45 @@ class Servo:
         if error[i] > .035:
             raise RuntimeError(f"J{i + 1} 关节反馈偏离伺服指令，已中断。")
         rejection = None
-        for scale in IK_STEP_SCALES if actual is not None else (1.,):
+        planned_at = monotonic()
+        reuse = plan is not None and plan.reusable(matrix, phase, stamp)
+        if reuse:
+            deadline = min(deadline, planned_at + MAX_FRAME_AGE - (time() - plan.stamp))
+        scale = plan.scale if plan is not None else 1.
+        for attempt, fixed_scale in enumerate(IK_STEP_SCALES if actual is not None else (1.,)):
             self.cancelled()
             if monotonic() >= deadline:
                 if rejection is not None:
                     raise JointTargetRejected(f"{rejection} 剩余伺服时间不足，已中断。") from rejection
                 raise RuntimeError("逆解或本机调度超过伺服发送期限，已中断。")
+            if plan is None:
+                scale = fixed_scale
             pose = matrix if scale == 1. else pose_between(actual, matrix, scale)
             try:
-                reference, velocity, acceleration, sent_velocity, sent_acceleration = self.joint_step(pose)
+                if reuse:
+                    goal = plan.goal
+                else:
+                    if plan is not None:
+                        plan.solves += 1
+                    goal = self.inverse_step(self.reference, pose)
+                # Interpolate between *checked* goals, then advance the joint
+                # reference and recheck velocity, acceleration and jerk at 60 ms.
+                blend = (plan is not None and not reuse and plan.goal is not None
+                         and plan.phase == phase and not plan.pending and attempt == 0
+                         and np.linalg.norm(matrix[:3, 3] - plan.command[:3, 3]) < 2 * MOVING_STEP
+                         and np.linalg.norm(rotation_error(matrix, plan.command)) < 2 * MOVING_TURN
+                         and np.max(np.abs(plan.goal - self.reference)) <= IK_JOINT_CHANGE_LIMIT)
+                step_goal = (plan.goal + goal) * .5 if blend else goal
+                reference, velocity, acceleration, sent_velocity, sent_acceleration = self.joint_step(step_goal)
             except JointTargetRejected as error:
                 if rejection is None or error.joint is not None:
                     rejection = error
+                if plan is not None:
+                    # Re-solve a shorter Cartesian move, never clip a joint branch.
+                    if not reuse:
+                        factor = .4 if error.change is None else min(.5, .72 * IK_JOINT_CHANGE_LIMIT / error.change)
+                        scale = max(.03125, scale * max(.125, factor))
+                    reuse = False
             else:
                 break
         else:
@@ -562,6 +684,12 @@ class Servo:
         self.command("MotionControl.servoJoint", reference.tolist(), 0., 0., PERIOD, .08, 100.)
         self.reference, self.joint_velocity, self.joint_acceleration = reference, velocity, acceleration
         self.sent_velocity, self.sent_acceleration = sent_velocity, sent_acceleration
+        if plan is not None:
+            plan.sends += 1
+            if reuse:
+                plan.pending = False
+            else:
+                plan.commit(goal, matrix, phase, stamp, scale, planned_at)
         return scale
 
     def motion_is_quiet(self):
@@ -668,6 +796,38 @@ class Servo:
         return self.servo_api != "legacy" or self.read("MotionControl.isServoModeEnabled") is False
 
 
+class FollowOnlyServo(Servo):
+    reference_rate = FOLLOW_REFERENCE_RATE
+    translation_gain = 1.
+
+    def extend_translation(self, actual, command, plan, gap, fresh):
+        """Gradually add translational lead before IK, leaving wrist and joint limits intact."""
+        room = 0.
+        if fresh and plan.goal is not None and plan.scale >= 1.:
+            used = float(np.max(np.abs(plan.goal - self.reference))) / IK_JOINT_CHANGE_LIMIT
+            # Withdraw the extra lead as any joint approaches its checked step
+            # budget or the tool moves inside the nominal hover clearance.
+            joint_room = np.clip((.90 - used) / .25, 0., 1.)
+            gap_room = np.clip((gap - .065) / (HoverIntercept.GAP - .065), 0., 1.)
+            room = min(joint_room, gap_room)
+        target_gain = 1. + (FOLLOW_TRANSLATION_GAIN - 1.) * room
+        if target_gain < self.translation_gain:
+            # Do not reuse or blend a longer cached goal after withdrawing lead.
+            plan.goal, plan.pending = None, False
+        self.translation_gain = min(self.translation_gain + .05, target_gain)
+        if self.translation_gain <= 1.:
+            return command
+        result = command.copy()
+        advance = command[:3, 3] - actual[:3, 3]
+        result[:3, 3] = actual[:3, 3] + limited(advance * self.translation_gain, FOLLOW_MAX_LEAD)
+        return result
+
+    def read(self, method, *args):
+        if method.startswith("IoControl.") and not method.startswith("IoControl.get"):
+            raise RuntimeError("仅跟随模式禁止写入控制柜 IO。")
+        return super().read(method, *args)
+
+
 class HoverMetrics:
     def __init__(self, start, hover):
         self.origin = start[:3, 3]
@@ -717,6 +877,7 @@ class PickSession:
         self.lock = Lock()
         self.stop = Event()
         self.worker = None
+        self.active_mode = None
         self.status = {"phase": "idle"}
         self.planned_pose = None
         self.planned_mode = None
@@ -732,6 +893,8 @@ class PickSession:
 
     def status_snapshot(self):
         state = {**self.status, "active": self.worker is not None}
+        if self.worker is not None:
+            state["control_mode"] = self.active_mode
         if self.github_handoff is not None:
             state["github_handoff_ready"] = True
         if self.hover_plan is not None:
@@ -754,9 +917,9 @@ class PickSession:
             return state
 
     def action(self, action, mode="tracking"):
-        if mode not in ("github", "fixed", "moving", "tracking"):
-            raise ValueError("请选择 GitHub、固定板 MoveLine 或移动板跟随模式。")
-        if mode == "moving" and action not in ("start", "plan", "stop"):
+        if mode not in ("github", "fixed", "moving", "tracking", "intercept"):
+            raise ValueError("请选择有效的控制模式。")
+        if mode in ("moving", "intercept") and action not in ("start", "plan", "stop"):
             raise ValueError("移动板跟随需要先检查当前跟随起点。")
         if action == "stop":
             self.stop.set()
@@ -785,6 +948,7 @@ class PickSession:
                     self.github_handoff = None
                 self.stop.clear()
                 self.status = {"phase": "waiting"}
+                self.active_mode = mode
                 self.worker = Thread(target=self.run, args=(action, mode), name="Visual pickup", daemon=True)
                 self.worker.start()
             elif action == "stop":
@@ -815,11 +979,14 @@ class PickSession:
         return MotionFeedback(AuboRpc(self.host, self.source_ip, timeout=.095), self.robot, holding=holding)
 
     def run(self, action="start", mode="tracking"):
-        servo = Servo(AuboRpc(self.host, self.source_ip, timeout=.14), self.robot, self.cancelled, self.motion_feedback,
-                      lambda: AuboSdkMotion.configured(self.host, self.robot), github=mode == "github")
+        driver = FollowOnlyServo if mode == "intercept" else Servo
+        servo = driver(AuboRpc(self.host, self.source_ip, timeout=.14), self.robot, self.cancelled, self.motion_feedback,
+                       lambda: AuboSdkMotion.configured(self.host, self.robot), github=mode == "github")
         status = {"phase": "engaged"}
         try:
-            if action == "start":
+            if mode == "intercept":
+                status = self.follow_intercept(servo, action)
+            elif action == "start":
                 if mode == "github":
                     self.pick_github(servo)
                 elif mode == "moving":
@@ -833,8 +1000,15 @@ class PickSession:
             elif action == "hover_test":
                 status = self.run_hover_comparison(servo, mode)
             elif mode == "moving":
-                _, _, _, moving = self.moving_start(servo, read_only=True)
-                status = {"phase": "moving_ready", "note": f"跟随起点已检查，当前板速 {moving.speed * 1000:.1f} mm/s。"}
+                _, start, _, moving, waypoint = self.moving_start(servo, read_only=True)
+                if waypoint is None:
+                    note = "可直接进入精跟随。"
+                else:
+                    travel = np.linalg.norm(waypoint[:3, 3] - start[:3, 3])
+                    note = f"先低速预对位约 {travel * 1000:.0f} mm，停稳复拍并复检后才进入精跟随。"
+                status = {"phase": "moving_ready", "note": f"抓取点速度 {moving.speed * 1000:.1f} mm/s，"
+                          f"板转速 {degrees(moving.turn_speed):.1f}°/s。{note}"
+                          "首段关节连续性预检通过。精跟随通常每 120 ms 求解，伺服每 60 ms 发送。"}
             else:
                 status = self.preposition(servo, execute=action == "preposition", fixed=mode != "tracking",
                                           github=mode == "github")
@@ -845,6 +1019,9 @@ class PickSession:
             if self.status["phase"] == "github_follow":
                 for key in ("commands_sent", "actual_shift_mm", "actual_motion"):
                     status[key] = self.status[key]
+            if mode in ("moving", "intercept") and "ik_solves" in self.status:
+                status["note"] = (f"本段上次反馈时已求逆解 {self.status['ik_solves']} 次，"
+                                  f"伺服发送 {self.status['servo_sends']} 次。")
         finally:
             try:
                 servo.close()
@@ -1026,48 +1203,297 @@ class PickSession:
         self.track(servo, images, start_pose, anchor, observation)
         self.engage(servo, images)
 
-    def moving_start(self, servo, *, read_only=False):
-        calibration = PickupCalibration(self.directory, self.host, self.robot)
-        servo.ready(calibration.tcp_offset, read_only=read_only)
-        images = PickObservations(self.preview, calibration)
+    def measure_moving(self, servo, images, *, after=None):
+        """Fit a contiguous stationary-camera window before starting a new segment."""
         moving = MovingBoard()
         end = monotonic() + 5.
+        failures = Counter()
+        recent_poses = deque()
+        usable = 0
+        best_span = 0.
+        limit_issue = None
         while monotonic() < end:
             self.cancelled()
             start, observation = images.sample(servo)
-            if observation is not None and moving.update(observation) and moving.ready:
-                if moving.position_error <= .007 and moving.angle_error <= radians(5):
-                    break
+            if observation is None:
+                failures[getattr(images, "last_issue", None) or "未收到新鲜的同步图像"] += 1
+            elif after is not None and observation[0] <= after:
+                failures["曝光早于复检开始"] += 1
+            elif not 0 <= time() - observation[0] <= MAX_FRAME_AGE:
+                failures["曝光时间异常或画面已过期"] += 1
+            else:
+                if moving.samples and observation[0] - moving.stamp > MAX_FRAME_AGE:
+                    failures["相邻有效位姿间隔超过 160 ms"] += 1
+                    moving = MovingBoard()
+                    recent_poses.clear()
+                accepted = moving.update(observation)
+                recent_poses.append((observation[0], accepted))
+                while observation[0] - recent_poses[0][0] > OBSERVATION_WINDOW:
+                    recent_poses.popleft()
+                if not accepted:
+                    failures["位姿跳变或重复帧"] += 1
+                else:
+                    usable += 1
+                    best_span = max(best_span, moving.span)
+                    if moving.ready and moving.span >= OBSERVATION_WINDOW:
+                        # Two alternating pose branches can each look stationary
+                        # once the tracker rejects every other observation.
+                        if sum(ok for _, ok in recent_poses) < .70 * len(recent_poses):
+                            failures["连续窗口内位姿跳变过多"] += 1
+                        elif not (moving.position_error <= .007 and moving.angle_error <= radians(5)):
+                            failures["位置或角度波动过大"] += 1
+                        elif not 0 <= time() - moving.stamp <= MAX_FRAME_AGE:
+                            failures["画面已过期"] += 1
+                        else:
+                            limit_issue = self.moving_speed_issue(moving, start, observation)
+                            if not limit_issue:
+                                return start, observation, moving
             self.stop.wait(STABLE_OBSERVATION_PERIOD)
-        else:
-            raise RuntimeError("未取得足够的新鲜移动板位姿来估计速度，请保持 ID 0 完整入画且深度有效。")
-        self.check_moving_speed(moving)
-        target, normal = moving.predict(time())
+        if limit_issue:
+            raise RuntimeError(limit_issue)
+        detail = "，".join(f"{reason} {count} 次" for reason, count in failures.most_common(3))
+        raise RuntimeError(f"5 秒内采纳 {usable} 帧，最长连续拟合窗口 {best_span * 1000:.0f} ms"
+                           f"（需至少 {OBSERVATION_WINDOW * 1000:g} ms）。{detail or '有效样本不足'}。")
+
+    def check_moving_route(self, servo, start, target, normal):
         self.check_fine_start(start, target, normal)
         if servo.check_fine_route(start, target, normal) is not None:
-            raise StartRangeRejected("当前腕部姿态需要备选悬停路线，请先用示教器调整，再启动移动板跟随。")
+            raise StartRangeRejected("当前腕部姿态需要备选悬停路线，无法直接精跟随。")
+
+    def moving_start(self, servo, *, read_only=False, allow_waypoint=True, after=None):
+        calibration = PickupCalibration(self.directory, self.host, self.robot)
+        servo.ready(calibration.tcp_offset, read_only=read_only)
+        images = PickObservations(self.preview, calibration, moving=True)
+        start, observation, moving = self.measure_moving(servo, images, after=after)
+        target, normal = moving.predict(time())
+        waypoint = None
+        far = np.linalg.norm(start[:3, 3] - target[:3, 3]) > MAX_REACH
+        try:
+            self.check_moving_route(servo, start, target, normal)
+        except (StartRangeRejected, PathRejected) as issue:
+            gap = float((start[:3, 3] - target[:3, 3]) @ normal)
+            if isinstance(issue, PathRejected) and issue.code == -24 and gap < .055:
+                raise PrepositionUnavailable(
+                    f"{issue}当前法向间隙 {gap * 1000:.1f} mm，低于预对位要求的 55 mm。"
+                    "已禁止近距离自动绕行。请调整机械臂起始构型、留出预对位空间后再检查路线。"
+                ) from issue
+            if not allow_waypoint or (isinstance(issue, PathRejected) and issue.code != -24):
+                raise
+            self.publish("moving_planning")
+            candidates = preposition_candidates(start, target, normal, images, coarse=far)
+            # Prefer a centered view with room for drift on either side of the fine workspace.
+            preferred_gap = min(.190, (start[:3, 3] - target[:3, 3]) @ normal)
+
+            def score(goal):
+                gap, lateral, _ = Approach.errors(goal, target, normal)
+                return np.linalg.norm(lateral) + abs(gap - preferred_gap)
+
+            waypoint, _ = self.select_preposition(
+                servo, start, target, normal, sorted(candidates, key=score), issue,
+                lambda pose, board, axis: self.check_moving_route(servo, pose, board, axis))
+
+        # Sample only the segment about to be executed. A waypoint is followed
+        # by a new observation and a new joint check from the measured pose.
+        servo.check_joint_route(start, target if waypoint is None else waypoint, "移动板", subdivisions=2)
+        # Path RPCs can outlast a frame. Only refit while stationary, never bridge a gap mid-motion.
+        if time() - observation[0] > MAX_FRAME_AGE / 2:
+            _, observation, moving = self.measure_moving(servo, images, after=time())
+            fresh, axis = moving.predict(time())
+            self.check_tracking_displacement(fresh, target)
+            changed = (np.linalg.norm(fresh[:3, 3] - target[:3, 3]) > .006
+                       or np.linalg.norm(rotation_error(fresh, target)) > radians(4))
+            if waypoint is None:
+                self.check_fine_start(start, fresh, axis)
+            elif not preposition_candidates(start, fresh, axis, images, exact=waypoint, coarse=far):
+                raise RuntimeError("移动板已偏离预对位视野，请重新检查。")
+            if changed:
+                self.check_moving_route(servo, start if waypoint is None else waypoint, fresh, axis)
+                if time() - observation[0] > MAX_FRAME_AGE:
+                    raise RuntimeError("移动板路线复检用时超过视觉有效期，请重新检查。")
         servo.check("RobotState.isSteady", True)
         actual = flange_transform(servo.read("RobotState.getToolPose"))
         if (np.linalg.norm(actual[:3, 3] - start[:3, 3]) > .002
                 or np.linalg.norm(rotation_error(actual, start)) > radians(1)):
             raise RuntimeError("预检期间机械臂姿态改变，请重新检查跟随起点。")
-        return images, start, observation, moving
+        return images, start, observation, moving, waypoint
 
     @staticmethod
-    def check_moving_speed(moving):
-        if moving.speed > MAX_BOARD_SPEED or np.linalg.norm(moving.omega) > MAX_BOARD_TURN_SPEED:
-            raise RuntimeError("标定板移动或转动过快，已停止跟随。")
+    def moving_speed_issue(moving, actual, observation):
+        _, target, normal, _ = observation
+        gap = float((actual[:3, 3] - target[:3, 3]) @ normal)
+        speed_limit, turn_limit = moving.speed_limits(gap)
+        normal_speed = abs(float(moving.velocity @ normal))
+        violations = []
+        if moving.speed > speed_limit:
+            violations.append(f"抓取点移动过快 {1000 * moving.speed:.1f} > {speed_limit * 1000:g} mm/s")
+        if normal_speed > APPROACH_SPEED:
+            violations.append(f"法向移动过快 {1000 * normal_speed:.1f} > {APPROACH_SPEED * 1000:g} mm/s")
+        if moving.turn_speed > turn_limit:
+            violations.append(f"板转动过快 {degrees(moving.turn_speed):.1f} > {degrees(turn_limit):g}°/s")
+        if violations:
+            return "，".join(violations) + f"。当前法向间隙 {gap * 1000:.1f} mm。"
+        return None
+
+    @staticmethod
+    def moving_metrics(moving, actual, observation):
+        _, target, normal, _ = observation
+        gap = float((actual[:3, 3] - target[:3, 3]) @ normal)
+        speed_limit, turn_limit = moving.speed_limits(gap)
+        return {"target_speed_mm_s": round(moving.speed * 1000, 1),
+                "target_turn_deg_s": round(degrees(moving.turn_speed), 1),
+                "speed_limit_mm_s": round(speed_limit * 1000), "turn_limit_deg_s": round(degrees(turn_limit)),
+                "follow_only": bool(moving.follow_only)}
+
+    @staticmethod
+    def check_hover_gap(pose, target, normal):
+        gap = float((pose[:3, 3] - target[:3, 3]) @ normal)
+        if not gap >= HoverIntercept.FLOOR:
+            raise RuntimeError(f"仅跟随要求法向间隙至少 55 mm，当前或预计为 {gap * 1000:.1f} mm。")
+
+    def follow_intercept(self, servo, action):
+        """Follow an offset above the moving board. There is no contact or return stage."""
+        if action not in ("plan", "start"):
+            raise ValueError("仅跟随模式只支持检查路线、开始和停止。")
+        calibration = PickupCalibration(self.directory, self.host, self.robot)
+        # Even a dry run checks that both valves are off and have no automatic binding.
+        servo.ready(calibration.tcp_offset)
+        images = PickObservations(self.preview, calibration, moving=True, follow_only=True)
+        start, observation, moving = self.measure_moving(servo, images)
+        anchor, axis = moving.predict(time())
+        self.check_hover_gap(start, observation[1], observation[2])
+
+        def check_route(board, normal):
+            self.check_hover_gap(start, board, normal)
+            goal = HoverIntercept.hover(board, normal)
+            length, angle = HoverIntercept.errors(start, goal)
+            if length > MAX_REACH or angle > MAX_START_ANGLE:
+                raise StartRangeRejected(f"到悬停点需移动 {length * 1000:.1f} mm、转动 {degrees(angle):.1f}°，"
+                                         "仅跟随首段上限为 240 mm、25°。")
+            if not preposition_candidates(start, board, normal, images, exact=goal):
+                raise StartRangeRejected("到 80 mm 悬停点的预计视野或深度不合适，请让标签完整入画并调整起点。")
+            servo.validate_path(start, goal, "仅跟随悬停路线")
+            servo.check_joint_route(start, goal, "仅跟随悬停", subdivisions=2)
+            return goal, length
+
+        hover, travel = check_route(anchor, axis)
+        if time() - observation[0] > MAX_FRAME_AGE / 2:
+            _, observation, moving = self.measure_moving(servo, images, after=time())
+        fresh, normal = moving.predict(time())
+        self.check_tracking_displacement(fresh, anchor)
+        self.check_hover_gap(start, observation[1], observation[2])
+        self.check_hover_gap(start, fresh, normal)
+        shift, turn = HoverIntercept.errors(hover, HoverIntercept.hover(fresh, normal))
+        if (shift > .006 or turn > radians(4)
+                or not preposition_candidates(start, fresh, normal, images, exact=hover)):
+            hover, travel = check_route(fresh, normal)
+        servo.check("RobotState.isSteady", True)
+        actual = flange_transform(servo.read("RobotState.getToolPose"))
+        drift, rotation = HoverIntercept.errors(actual, start)
+        if drift > .002 or rotation > radians(1) or not 0 <= time() - observation[0] <= MAX_FRAME_AGE:
+            raise RuntimeError("跟随预检期间起点变化或图像过期，请重新检查。")
+        if action == "plan":
+            return {"phase": "intercept_ready", "control_mode": "intercept",
+                    "note": f"当前间隙 {1000 * Approach.errors(actual, fresh, normal)[0]:.1f} mm，"
+                            f"初始悬停路线约 {travel * 1000:.1f} mm，板速 {moving.speed * 1000:.1f} mm/s。"
+                            "启动时重新测量并检查，不执行吸取。"}
+
+        self.cancelled()
+        servo.open()
+        planner, approach, plan = HoverIntercept(), Approach(), MovingJointPlan()
+        deadline = next_health = monotonic()
+        ends = deadline + 38.
+        while monotonic() < ends:
+            self.cancelled()
+            cycle = monotonic()
+            if cycle > deadline + .022:
+                raise RuntimeError("伺服循环调度中断。")
+            actual, update = images.sample(servo)
+            if update is not None:
+                # A close reading must stop motion even when rejected as a pose outlier.
+                self.check_hover_gap(actual, update[1], update[2])
+                self.check_tracking_displacement(update[1], anchor)
+            observation, accepted = self.moving_update(moving, observation, update, actual)
+            stamp, raw, normal, depth = observation
+            now = time()
+            if not 0 <= now - stamp <= MAX_FRAME_AGE:
+                raise RuntimeError("标签丢失、遮挡或画面过期，跟随已中断。")
+            if servo.feedback is None and cycle >= next_health:
+                servo.healthy(True)
+                next_health = cycle + .25
+            current, axis = moving.predict(now)
+            self.check_tracking_displacement(current, anchor)
+            self.check_hover_gap(actual, raw, normal)
+            self.check_hover_gap(actual, current, axis)
+            target, direction, horizon = planner.aim(
+                moving, actual, now, anchor,
+                lambda pose, n, goal: preposition_candidates(actual, pose, n, images, exact=goal))
+            velocity = moving.velocity + np.cross(moving.omega, axis * HoverIntercept.GAP)
+            command, *_ = approach.step(actual, target, direction, PERIOD, min_gap=HoverIntercept.GAP,
+                                        board_velocity=velocity, board_omega=moving.omega, intercept_time=horizon)
+            gap, lateral, _ = Approach.errors(actual, raw, normal)
+            estimated_gap = float((actual[:3, 3] - current[:3, 3]) @ axis)
+            command = servo.extend_translation(actual, command, plan, min(gap, estimated_gap),
+                                               accepted and now - stamp <= PERIOD)
+            for pose in (actual, command):
+                if np.linalg.norm(pose[:3, 3] - start[:3, 3]) > MAX_REACH:
+                    raise RuntimeError("已到本轮 240 mm 跟随范围边界。")
+            self.check_hover_gap(command, raw, normal)
+            self.check_hover_gap(command, current, axis)
+            if plan.goal is not None:
+                self.check_hover_gap(plan.command, raw, normal)
+                self.check_hover_gap(plan.command, current, axis)
+            phase = "intercept_track" if planner.tracking else ("intercept_aim" if horizon else "intercept_align")
+            deadline = cycle + PERIOD
+            servo.send(command, min(deadline - .010, monotonic() + MAX_FRAME_AGE - (time() - stamp)),
+                       actual=actual, plan=plan, phase=(phase, accepted), stamp=stamp)
+            metrics = self.moving_metrics(moving, actual, observation)
+            metrics.update(follow_only=True, horizon_ms=round(horizon * 1000), ik_solves=plan.solves,
+                           servo_sends=plan.sends, gap_mm=round(gap * 1000, 1),
+                           lateral_mm=round(float(np.linalg.norm(lateral)) * 1000, 1),
+                           depth_mm=round(depth * 1000, 1), age_ms=round((now - stamp) * 1000))
+            self.publish(phase, **metrics)
+            self.stop.wait(max(0., deadline - monotonic()))
+        self.cancelled()
+        return {"phase": "intercept_done", "control_mode": "intercept"}
 
     def pick_moving(self, servo):
-        images, start, observation, moving = self.moving_start(servo)
+        images, start, observation, moving, waypoint = self.moving_start(servo)
+        if waypoint is not None:
+            first_target = observation[1]
+            servo.open()
+            self.follow_segment(servo, images, start, waypoint, observation, moving=moving)
+            servo.close()
+            self.publish("moving_reacquire")
+            images, start, observation, moving, _ = self.moving_start(servo, allow_waypoint=False, after=time())
+            self.check_tracking_displacement(observation[1], first_target)
         anchor = observation[1]
+        initial_normal = observation[2]
         finish_at = monotonic() + 38.
         for attempt in range(2):
             self.check_tracking_displacement(observation[1], anchor)
             if monotonic() >= finish_at:
                 raise RuntimeError("本轮未在限定时间内达到抓取条件。")
             servo.open()
-            self.track(servo, images, start, anchor, observation, moving=moving, finish_at=finish_at)
+            try:
+                self.track(servo, images, start, anchor, observation, moving=moving, finish_at=finish_at,
+                           allow_recheck=attempt == 0)
+            except RecheckFollowRoute:
+                servo.close()
+                self.publish("moving_route_recheck")
+                recheck_end = min(finish_at, monotonic() + 1.)
+                images, actual, observation, moving, _ = self.moving_start(
+                    servo, allow_waypoint=False, after=time())
+                self.check_tracking_displacement(observation[1], anchor)
+                fresh_gap = (actual[:3, 3] - observation[1][:3, 3]) @ observation[2]
+                if monotonic() >= recheck_end or fresh_gap < FAST_FOLLOW_GAP:
+                    raise RuntimeError("横向跟随复检超时或剩余间隙不足，已停稳。")
+                # Only renew lateral displacement after a fresh controller check.
+                # Retain the original normal, wrist and total robot travel bounds.
+                anchor = anchor.copy()
+                delta = observation[1][:3, 3] - anchor[:3, 3]
+                anchor[:3, 3] += delta - initial_normal * (delta @ initial_normal)
+                servo.open()
+                self.track(servo, images, start, anchor, observation, moving=moving, finish_at=finish_at)
             try:
                 self.engage(servo, images, moving=moving)
                 return
@@ -1075,7 +1501,7 @@ class PickSession:
                 if attempt:
                     raise
                 self.publish("moving_recheck")
-                images, _, observation, moving = self.moving_start(servo)
+                images, _, observation, moving, _ = self.moving_start(servo, allow_waypoint=False)
 
     @staticmethod
     def check_tracking_displacement(target, anchor):
@@ -1283,7 +1709,7 @@ class PickSession:
                 return candidate, alternative
         details = "".join(sorted(rejected))
         raise PrepositionUnavailable(f"{initial_issue or ''}未找到能保持标签入画且通过检查的{label}路线。"
-                                     f"{details}请用示教器缩短与目标的距离，或减少腕部转角后再规划。")
+                                     f"{details}请调整机械臂起始构型并保持标签完整入画后再规划。")
 
     def find_preposition_stage(self, servo, images, start, observation, initial_issue, sigma, *, allow_coarse):
         _, anchor, normal, _ = observation
@@ -1534,10 +1960,12 @@ class PickSession:
             self.stop.wait(.025)
         raise RuntimeError("MoveLine 在限定时间内未到达线段终点并停稳。")
 
-    def follow_segment(self, servo, images, start, candidate, observation):
+    def follow_segment(self, servo, images, start, candidate, observation, *, moving=None):
         travel = np.linalg.norm(candidate[:3, 3] - start[:3, 3])
         rotation = np.linalg.norm(rotation_error(candidate, start))
-        duration = 1.875 * max(travel / .015, rotation / .08, .5)
+        cruise_time = max(travel / .015, rotation / .08, .5)
+        ramp = min(1., cruise_time)
+        duration = cruise_time + ramp if moving is not None else 1.875 * cruise_time
         begin = deadline = next_health = monotonic()
         trajectory_time = 0.
         quiet_since = None
@@ -1549,14 +1977,20 @@ class PickSession:
             if cycle > deadline + .022:
                 raise RuntimeError("沿已验证的线段移动时，伺服循环调度中断。")
             actual, update = images.sample(servo)
-            if update:
+            if moving is not None:
+                observation, _ = self.moving_update(moving, observation, update, actual)
+            elif update:
                 observation = update
             stamp, target, normal, depth = observation
             age = time() - stamp
             if not 0 <= age <= MAX_FRAME_AGE:
                 raise RuntimeError("预对位时标签丢失或画面过期，已中止。")
-            if (np.linalg.norm(target[:3, 3] - anchor[:3, 3]) > .015
-                    or np.linalg.norm(rotation_error(target, anchor)) > radians(8)):
+            if moving is not None:
+                self.check_tracking_displacement(target, anchor)
+                if (candidate[:3, 3] - target[:3, 3]) @ normal < .045:
+                    raise RuntimeError("移动板已靠近预对位点，剩余路线间隙不足。")
+            elif (np.linalg.norm(target[:3, 3] - anchor[:3, 3]) > .015
+                  or np.linalg.norm(rotation_error(target, anchor)) > radians(8)):
                 raise RuntimeError("预对位时标签位置或角度变动，已中止。")
             if (np.linalg.norm(actual[:3, 3] - last_command[:3, 3]) > .010
                     or np.linalg.norm(rotation_error(actual, last_command)) > radians(5)
@@ -1567,8 +2001,10 @@ class PickSession:
                 servo.check("RobotManage.getOperationalMode", "Manual")
                 next_health = cycle + .25
             remaining = np.linalg.norm(candidate[:3, 3] - actual[:3, 3])
-            self.publish("prepositioning", depth_mm=round(depth * 1000, 1),
-                         age_ms=round(age * 1000), remaining_mm=round(remaining * 1000, 1))
+            metrics = {} if moving is None else self.moving_metrics(moving, actual, observation)
+            self.publish("prepositioning" if moving is None else "moving_prepositioning",
+                         depth_mm=round(depth * 1000, 1), age_ms=round(age * 1000),
+                         remaining_mm=round(remaining * 1000, 1), **metrics)
             if (trajectory_time >= duration and remaining < .002
                     and np.linalg.norm(rotation_error(candidate, actual)) < radians(2) and servo.motion_is_quiet()):
                 quiet_since = cycle if quiet_since is None else quiet_since
@@ -1576,8 +2012,10 @@ class PickSession:
                     return
             else:
                 quiet_since = None
-            fraction = min((trajectory_time + PERIOD) / duration, 1.)
-            command = pose_between(start, candidate, smooth_progress(fraction))
+            elapsed = min(trajectory_time + PERIOD, duration)
+            fraction = (smooth_progress(elapsed / duration) if moving is None
+                        else ramp_progress(elapsed, duration, ramp))
+            command = pose_between(start, candidate, fraction)
             # Never catch up by squeezing a delayed setpoint into a shorter period.
             deadline = cycle + PERIOD
             scale = servo.send(command, min(deadline - .010, monotonic() + (MAX_FRAME_AGE - (time() - stamp))),
@@ -1587,11 +2025,26 @@ class PickSession:
             self.stop.wait(max(0., deadline - monotonic()))
         raise RuntimeError("未在限定时间内到达已验证的线段终点。")
 
-    def track(self, servo, images, origin, anchor, observation, *, moving=None, finish_at=None):
+    def moving_update(self, moving, previous, update, actual):
+        if update is not None and update[0] - previous[0] > MAX_FRAME_AGE:
+            raise RuntimeError("移动板的连续视觉反馈已过期，伺服已中断。")
+        accepted = update is not None and moving.update(update)
+        observation = update if accepted else previous
+        if not moving.ready:
+            raise RuntimeError("移动板连续观测不足，无法估计板速，伺服已中断。")
+        issue = self.moving_speed_issue(moving, actual, observation)
+        if issue:
+            raise RuntimeError(issue)
+        return observation, accepted
+
+    def track(self, servo, images, origin, anchor, observation, *, moving=None, finish_at=None,
+              allow_recheck=False):
         approach = Approach()
+        plan = MovingJointPlan() if moving is not None else None
         deadline = next_health = monotonic()
         ends = deadline + 38 if finish_at is None else finish_at
         converged = None
+        slow_since = None
         quiet_since = None
         target = observation[1].copy()
         while monotonic() < ends:
@@ -1600,12 +2053,12 @@ class PickSession:
             if cycle > deadline + .022:
                 raise RuntimeError("伺服循环调度中断。")
             actual, update = images.sample(servo)
-            if moving is not None and update is not None and update[0] - observation[0] > MAX_FRAME_AGE:
-                raise RuntimeError("移动板的连续视觉反馈已过期，伺服已中断。")
-            accepted = update is not None and (moving is None or moving.update(update))
-            if accepted:
-                observation = update
-                if moving is None:
+            if moving is not None:
+                observation, accepted = self.moving_update(moving, observation, update, actual)
+            else:
+                accepted = update is not None
+                if accepted:
+                    observation = update
                     target[:3, 3] += .42 * (update[1][:3, 3] - target[:3, 3])
                     delta = rotation_error(update[1], target)
                     target[:3, :3] = cv2.Rodrigues(.35 * delta)[0] @ target[:3, :3]
@@ -1623,14 +2076,36 @@ class PickSession:
                 command, gap, slip, angle = approach.step(actual, target, raw_normal, PERIOD)
                 metrics = {}
             else:
-                self.check_moving_speed(moving)
-                capture_window = moving.capture_window
+                # Require sustained low speed before closing the gap, exit on the first bad fit.
+                if not accepted or not moving.capture_window:
+                    slow_since = None
+                elif slow_since is None:
+                    slow_since = stamp
+                capture_window = slow_since is not None and stamp - slow_since >= MOVING_CAPTURE_DWELL
                 target, normal = moving.predict(now)
+                if allow_recheck and accepted:
+                    shift = target[:3, 3] - anchor[:3, 3]
+                    along_board = shift - normal * (shift @ normal)
+                    distance = np.linalg.norm(along_board)
+                    # Leave room for the stop and the stationary observation window.
+                    if (distance >= .026 and along_board @ moving.velocity > .014 * distance
+                            and (actual[:3, 3] - raw_target[:3, 3]) @ raw_normal >= .055
+                            and (actual[:3, 3] - origin[:3, 3]) @ along_board > .010 * distance):
+                        raise RecheckFollowRoute
+                # Reserve tangential velocity for tracking. Increase clearance before
+                # reaching the near-field limit instead of chasing the board down.
+                ratio = max(moving.speed / APPROACH_SPEED, moving.turn_speed / APPROACH_TURN_SPEED)
+                standoff = MOVING_HOLD_GAP + .048 * np.clip((ratio - .45) / .40, 0., 1.)
+                if moving.follow_only:
+                    standoff = max(standoff, float((actual[:3, 3] - target[:3, 3]) @ normal))
                 command, gap, slip, angle = approach.step(
-                    actual, target, normal, PERIOD, min_gap=0. if capture_window else MOVING_HOLD_GAP,
+                    actual, target, normal, PERIOD, min_gap=0. if capture_window else standoff,
                     board_velocity=moving.velocity, board_omega=moving.omega,
                 )
-                metrics = {"target_speed_mm_s": round(moving.speed * 1000, 1), "capture_window": capture_window}
+                if moving.follow_only and (command[:3, 3] - raw_target[:3, 3]) @ raw_normal < FAST_FOLLOW_GAP:
+                    raise RuntimeError("快速跟随的预期间隙不足 45 mm，已停止靠近。")
+                metrics = self.moving_metrics(moving, actual, observation)
+                metrics.update(capture_window=capture_window, ik_solves=plan.solves, servo_sends=plan.sends)
             if (gap < -.005 or np.linalg.norm(command[:3, 3] - origin[:3, 3]) > MAX_REACH
                     or (command[:3, 3] - raw_target[:3, 3]) @ raw_normal < -.005):
                 raise RuntimeError("末端超出本轮允许的接近范围。")
@@ -1642,7 +2117,8 @@ class PickSession:
                 converged = None
             self.publish("tracking", gap_mm=round(gap * 1000, 1), lateral_mm=round(slip * 1000, 1),
                          depth_mm=round(depth * 1000, 1), age_ms=round(age * 1000), **metrics)
-            if converged is not None and stamp - converged > .28:
+            settling = converged is not None and stamp - converged > .28
+            if settling:
                 command = actual
                 self.publish("settling")
                 if servo.motion_is_quiet():
@@ -1655,8 +2131,14 @@ class PickSession:
             else:
                 quiet_since = None
             deadline = cycle + PERIOD
-            servo.send(command, min(deadline - .010,
-                                    monotonic() + (MAX_FRAME_AGE - (time() - stamp))), actual=actual)
+            phase = None if moving is None else (moving.follow_only, capture_window, settling, accepted)
+            if plan is not None and plan.goal is not None:
+                # The previous goal may no longer meet clearance after the board moved.
+                floor = FAST_FOLLOW_GAP if moving.follow_only else -.005
+                if (plan.command[:3, 3] - raw_target[:3, 3]) @ raw_normal < floor:
+                    plan.goal, plan.pending = None, False
+            servo.send(command, min(deadline - .010, monotonic() + (MAX_FRAME_AGE - (time() - stamp))),
+                       actual=actual, plan=plan, phase=phase, stamp=stamp)
             self.stop.wait(max(0, deadline - monotonic()))
         raise RuntimeError("本轮未在限定时间内达到抓取条件。")
 
@@ -1775,8 +2257,10 @@ class PickSession:
 
 
 class PickObservations:
-    def __init__(self, preview, calibration):
+    def __init__(self, preview, calibration, *, moving=False, follow_only=False):
         self.preview, self.calibration = preview, calibration
+        self.moving = moving
+        self.follow_only = follow_only
         self.detector = TagCamera("d405_wrist").detector
         self.buffer = FlangePoseBuffer(max_gap=.11, capacity=12)
         self.previous_stamp = 0.
@@ -1805,31 +2289,50 @@ class PickObservations:
         if frame is None or frame.stamp <= self.previous_stamp or time() - frame.stamp > MAX_FRAME_AGE:
             self.last_issue = "没有新鲜的同步图像"
             return flange, None
+        previous = self.previous_stamp
         self.previous_stamp = frame.stamp
+        observation = self._estimate(frame, flange_at)
+        # At 60 fps several frames may arrive between two servo ticks. If the
+        # latest pose is ambiguous, try an unused frame from this same period.
+        if self.follow_only:
+            for _ in range(2):
+                if observation is not None or self.last_issue != "标签角点与深度未能解出可靠姿态":
+                    break
+                frame = self.preview.tag_before(np.nextafter(frame.stamp, -np.inf))
+                if (frame is None or frame.stamp <= previous or self.previous_stamp - frame.stamp > .045
+                        or not 0 <= time() - frame.stamp <= MAX_FRAME_AGE):
+                    break
+                observation = self._estimate(frame, flange_at)
+        return flange, observation
+
+    def _estimate(self, frame, flange_at):
         if frame.serial != self.calibration.serial:
             raise RuntimeError("当前 D405 与手眼标定的相机序列号不一致。")
         corners = frame.corners
         if corners is None:
             self.last_issue = "未检测到唯一的 ID 0"
-            return flange, None
+            return None
         if np.any(corners < 4) or np.any(corners > [WIDTH - 5, HEIGHT - 5]):
             self.last_issue = "标签边角过于靠近画面边缘"
-            return flange, None
+            return None
         if frame.depth is None or not .07 <= frame.depth <= .50:
             self.last_issue = "标签中心缺少有效深度"
-            return flange, None
+            return None
         try:
             base_flange = flange_at(frame.stamp)
         except ValueError:
             self.last_issue = "曝光时刻缺少可插值的法兰位姿"
-            return flange, None
+            return None
         if self.tag_to_pick is None:
             self.intrinsics = frame.intrinsics
             self.tag_to_pick = self.calibration.tag_to_pick(frame.intrinsics, self.detector)
-        estimate = camera_tag(corners, frame.depth, frame.intrinsics, self.calibration.size, frame.depth_support)
+        estimate = camera_tag(corners, frame.depth, frame.intrinsics, self.calibration.size, frame.depth_support,
+                              refine_ambiguous=self.follow_only)
+        if estimate is not None and self.moving:
+            estimate = moving_tag_position(estimate, frame.depth, frame.intrinsics, frame.depth_support)
         if estimate is None:
             self.last_issue = "标签角点与深度未能解出可靠姿态"
-            return flange, None
+            return None
         self.last_issue = None
         tag = base_flange @ self.calibration.flange_camera @ estimate
-        return flange, (frame.stamp, tag @ self.tag_to_pick, -tag[:3, 1], frame.depth)
+        return frame.stamp, tag @ self.tag_to_pick, -tag[:3, 1], frame.depth

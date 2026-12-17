@@ -2,6 +2,12 @@
 
 本分支 `aubo_control` 保存机械臂控制侧工作；视觉研究代码在 `vision` 分支。
 
+## 2026-12-17 更新静抓动控制
+
+- [实机抓取控制](d405_pick_control/README.md)新增「预测拦截＋实时跟随」模式，保持约 80 mm 悬停间隙，禁止写入 IO。原有移动板抓取仍是独立入口。
+- 仅跟随模式在预对位和实时跟随中按关节余量调整平移前看量。保留 J4 换向平滑、逆解连续性和反馈过期保护。
+- [完整监控台](https://github.com/yangyuntian853-droid/Drone-Grasping/tree/software)和[实机视觉](https://github.com/yangyuntian853-droid/Drone-Grasping/tree/vision/d405_hardware_vision)已同步更新。
+
 ## 2026-12-09 新增 D405 实机抓取控制
 
 - 新增 [`d405_pick_control/`](d405_pick_control/README.md)，归档腕部 D405 和 AUBO i16 联调使用的 Python 控制代码，涵盖固定板 MoveLine 抓取、固定板 GitHub ServoJ 跟随与移动板 ServoJ 跟随。
