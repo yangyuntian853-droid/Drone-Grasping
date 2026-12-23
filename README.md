@@ -2,6 +2,10 @@
 
 本分支 `aubo_control` 保留当前 D405 与 AUBO i16 实机抓取控制及其依赖，入口见 [d405_pick_control](d405_pick_control/README.md)。
 
+## 移动板仅跟随
+
+[连续滚动区域 MPC](d405_pick_control/README.md)使用自适应预测与双频 ServoJ，在标定接触位上方约 80 mm 跟随。该档禁止写入 IO。运行入口在 [software 分支](https://github.com/yangyuntian853-droid/Drone-Grasping/tree/software)，视觉和标定在 [vision 分支](https://github.com/yangyuntian853-droid/Drone-Grasping/tree/vision/d405_hardware_vision)。
+
 ## 当前内容
 
 - `d405_pick_control/capture_sim/pick_control.py`：固定板抓取、移动板抓取、预测拦截与实时跟随，以及轨迹和关节参考检查。

@@ -1,2 +1,4 @@
 numpy==2.5.4
 opencv-contrib-python==5.0.0.93
+osqp>=1.1,<2
+scipy>=1.13,<2

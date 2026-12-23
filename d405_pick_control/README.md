@@ -10,7 +10,19 @@
 | `capture_sim/aubo_j6_test.py` | 实机腕部单次运动诊断，默认预检 |
 | `capture_sim/d405.py`、`pick_vision.py`、`aubo_calibration.py` | 控制测试所需的相机、位姿和标定依赖 |
 
-## 静抓动的两个入口
+## 连续滚动区域 MPC
+
+连续滚动区域 MPC（`mpc_rolling`）只跟随移动板，目标间隙 80 mm，低于 55 mm 中断。程序不会进入吸取流程、写入 IO 或自动回位。既有固定板、移动板抓取是独立模式，可操作真实电磁阀。
+
+- 使用 200 mm 方板和居中 60 mm 黑框的 AprilTag 36h11 ID 0。板面 40 × 40 mm 区域和 ±12° 板内转角容差用于减少追逐中心点造成的抖动。
+- 每 60 ms 规划一次，每 30 ms 发送一个平滑插值点。根据视觉拟合、延迟和关节余量调速，保留关节跳变、加速度、加加速度、反馈过期和图像 160 ms 时限保护。
+- 对新观测、估计和预测检查局部 45 mm / 14° 边界。仅在观测可信且机械臂跟上时更新参考。法兰相对本轮起点始终限制在 240 mm / 25°。边界余量不能代表无碰撞行程。
+
+[目标预测](capture_sim/adaptive_mpc.py)按平移和转动分别估计置信度。[区域投影](capture_sim/zone_mpc.py)生成悬停参考，[动态限速](capture_sim/dynamic_mpc.py)给出速度预算，[关节优化器](capture_sim/hover_mpc.py)约束滚动时域内的轨迹。执行端用独立反馈复核每个发送点，超时停止，不补发。每轮最多 38 秒。
+
+可在该目录运行 `python -m pytest -q tests/test_dynamic_mpc.py tests/test_zone_mpc.py tests/test_mpc_frame_age.py`，检查预检隔离、丢帧、边界和不写 IO。
+
+## 原有移动板入口
 
 - `intercept` 负责预测拦截和实时跟随。只检查通往悬停点的首段路线，启动时重新采样。保持约 80 mm 法向间隙，低于 55 mm 中断，单轮最多 38 秒。禁止写入 IO，结束后不自动回位。
 - `moving` 负责移动板抓取。根据起点选择预对位或精跟随，复核低速吸取条件后可开启 DO00、DO01。仅跟随测试请使用 `intercept`。

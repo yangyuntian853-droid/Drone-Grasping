@@ -1,8 +1,11 @@
 """Continuous eye-in-hand approach for the calibrated D405/AUBO pickup."""
 
 from collections import Counter, deque
+from concurrent.futures import ThreadPoolExecutor
+from copy import copy
 from dataclasses import dataclass
 from http.client import HTTPException
+import logging
 from math import atan2, degrees, exp, hypot, radians, sqrt
 from pathlib import Path
 from threading import Event, Lock, Thread
@@ -12,6 +15,7 @@ from time import sleep, time
 import cv2
 import numpy as np
 
+from .adaptive_mpc import AdaptiveForecast, JointSpline, SUBSTEPS
 from .aubo_calibration import flange_transform
 from .aubo_feedback import MotionFeedback
 from .aubo_io import SUCTION_OUTPUTS, suction_output_states
@@ -20,12 +24,23 @@ from .aubo_sdk import AuboSdkMotion
 from .d405 import WIDTH, HEIGHT
 from .github_follow import FINE_ENTRY_DISTANCE, GithubFollow
 from .handeye import FlangePoseBuffer
+from .hover_mpc import ArmModel, HoverMPC, PLAN_BUDGET
 from .moving_board import APPROACH_SPEED, APPROACH_TURN_SPEED, FAST_FOLLOW_GAP, HoverIntercept, MovingBoard
 from .pick_vision import PickupCalibration, camera_tag, moving_tag_position
 from .vision import TagCamera
+from .zone_mpc import HoverZone, RollingAnchor
+from .dynamic_mpc import DynamicSpeed
 
 
 PERIOD = .060
+SERVO_TICK = PERIOD / SUBSTEPS
+DUAL_TICK_TOLERANCE = .008
+DUAL_WAIT_SLICE = .003
+DUAL_PLAN_RESERVE = PLAN_BUDGET + .010  # Keep time for IK and independent guards.
+DUAL_REFRESH_LIMIT = .020
+DUAL_START_TIMEOUT = .500
+MOTION_RPC_TIMEOUT = .140
+LOG = logging.getLogger(__name__)
 MAX_FRAME_AGE = .16
 OBSERVATION_PERIOD = .040
 STABLE_OBSERVATION_PERIOD = .025
@@ -48,6 +63,12 @@ JOINT_REFERENCE_RATE = 8.  # s^-1, critically damped joint trajectory reference
 FOLLOW_REFERENCE_RATE = 5.3
 FOLLOW_TRANSLATION_GAIN = 1.25
 FOLLOW_MAX_LEAD = .010  # metres, including board-velocity feedforward
+DYNAMIC_MODES = ("mpc_dynamic", "mpc_rolling")
+ZONE_MODES = ("mpc_zone", *DYNAMIC_MODES)
+DUAL_MODES = ("mpc_adaptive", *ZONE_MODES)
+FAST_MODES = ("mpc_fast", *ZONE_MODES)
+MPC_MODES = ("mpc", "mpc_fast", *DUAL_MODES)
+FOLLOW_MODES = ("intercept", *MPC_MODES)
 JOINT_SPEED_LIMIT = .20
 JOINT_ACCEL_LIMIT = .65
 JOINT_JERK_LIMIT = 11.
@@ -498,7 +519,7 @@ class Servo:
             self.cancelled()
             self.sdk = self.sdk_factory()
 
-    def open(self):
+    def open(self, *, defer_servo=False):
         self.moving = False
         self.joint_velocity.fill(0.)
         self.joint_acceleration.fill(0.)
@@ -522,13 +543,21 @@ class Servo:
             sample = self.feedback.wait_for_runtime("Stopped", self.cancelled)
             self.reference = sample.joints.copy()
         self.cancelled()
-        # Mark ownership before the RPC. A timeout can lose the reply after the command was accepted.
-        self.runtime = True
-        self.command("RuntimeMachine.start")
+        self.request_runtime_start()
         if self.feedback is None:
             self.check("RuntimeMachine.getStatus", "Running")
         else:
             self.feedback.wait_for_runtime("Running", self.cancelled)
+        if not defer_servo:
+            self.enable_servo()
+
+    def request_runtime_start(self):
+        # Mark ownership before the RPC. A timeout can lose the reply after the command was accepted.
+        self.runtime = True
+        self.command("RuntimeMachine.start")
+
+    def enable_servo(self):
+        self.cancelled()
         if self.servo_api == "select":
             self.command("MotionControl.setServoModeSelect", 1)
             expires = monotonic() + .35
@@ -601,10 +630,15 @@ class Servo:
         reference, velocity, acceleration = joint_reference_step(goal, self.reference, self.joint_velocity,
                                                                  self.joint_acceleration, PERIOD,
                                                                  rate=self.reference_rate)
+        return self.checked_reference(reference, velocity, acceleration)
+
+    def checked_reference(self, reference, velocity, acceleration, *, period=PERIOD):
+        if not np.isfinite(reference).all():
+            raise JointTargetRejected("无效关节设定点。")
         self.check_joint_limits(reference, "伺服设定点")
-        sent_velocity = (reference - self.reference) / PERIOD
-        sent_acceleration = (sent_velocity - self.sent_velocity) / PERIOD
-        jerk = (sent_acceleration - self.sent_acceleration) / PERIOD
+        sent_velocity = (reference - self.reference) / period
+        sent_acceleration = (sent_velocity - self.sent_velocity) / period
+        jerk = (sent_acceleration - self.sent_acceleration) / period
         for values, limit, label in ((sent_velocity, self.joint_speed_limit, "速度"),
                                      (sent_acceleration, JOINT_ACCEL_LIMIT, "加速度"),
                                      (jerk, JOINT_JERK_LIMIT, "加加速度")):
@@ -775,6 +809,9 @@ class Servo:
             except (RuntimeError, OSError, ValueError, HTTPException) as error:
                 errors.append(str(error))
         self.runtime = False
+        self.confirm_stopped(errors)
+
+    def confirm_stopped(self, errors):
         try:
             deadline = monotonic() + 1.2
             while monotonic() < deadline:
@@ -826,6 +863,308 @@ class FollowOnlyServo(Servo):
         if method.startswith("IoControl.") and not method.startswith("IoControl.get"):
             raise RuntimeError("仅跟随模式禁止写入控制柜 IO。")
         return super().read(method, *args)
+
+
+class MpcServo(FollowOnlyServo):
+    """Use only the first optimized reference after a separate controller IK check."""
+
+    mpc_mode = "mpc"
+
+    def prepare(self):
+        def fk(q):
+            self.cancelled()
+            result = self.read("RobotAlgorithm.forwardKinematics", q.tolist())
+            if (not isinstance(result, list) or len(result) != 2
+                    or type(result[1]) is not int or result[1] != 0):
+                raise RuntimeError("控制柜未返回有效正解，不能启用 MPC。")
+            return flange_transform(result[0])
+
+        self.reference = six(self.read("RobotState.getJointPositions"), "关节反馈")
+        self.minimum = six(self.read("RobotConfig.getLimitJointMinPositions"), "关节下限")
+        self.maximum = six(self.read("RobotConfig.getLimitJointMaxPositions"), "关节上限")
+        limits = six(self.read("RobotConfig.getLimitJointMaxSpeeds"), "关节速度上限")
+        if np.any(limits <= 0.) or np.any(self.minimum >= self.maximum):
+            raise RuntimeError("控制柜关节限制无效，不能启用 MPC。")
+        self.joint_speed_limit = np.minimum(limits, JOINT_SPEED_LIMIT)
+        self.check_joint_limits(self.reference, "MPC 起点")
+        if np.any(self.minimum + .035 > self.reference) or np.any(self.maximum - .035 < self.reference):
+            raise RuntimeError("起点接近关节限位，无法校验 MPC 运动学模型。")
+        model = ArmModel(self.reference, fk)
+        model.check(self.reference, flange_transform(self.read("RobotState.getToolPose")))
+        self.controller = HoverMPC(model, PERIOD, self.minimum, self.maximum, self.joint_speed_limit,
+                                   fast=self.mpc_mode in FAST_MODES)
+
+    def optimize(self, moving, now):
+        if self.feedback is not None:
+            sample = self.feedback.snapshot()
+            self.controller.model.check(sample.joints, sample.flange)
+            if self.controller.dynamic is not None:
+                self.controller.dynamic.feedback_age = max(0., monotonic() - sample.started)
+                self.controller.dynamic.actual = sample.flange
+        if self.controller.dynamic is not None:
+            self.controller.dynamic.image_age = max(0., time() - moving.stamp)
+        self.proposal = self.controller.solve(self.reference, self.sent_velocity, self.sent_acceleration,
+                                             moving, now)
+        return self.proposal
+
+    def joint_step(self, goal):
+        # The optimizer already constrains the discrete position differences.
+        # Check them again, without putting another reference filter behind MPC.
+        reference = self.proposal.joints
+        self.check_joint_change(self.reference, reference)
+        if np.max(np.abs(goal - reference)) > .0005:
+            raise JointTargetRejected("MPC 首步与控制柜逆解不一致，已中断。")
+        velocity = (reference - self.reference) / PERIOD
+        acceleration = (velocity - self.sent_velocity) / PERIOD
+        return self.checked_reference(reference, velocity, acceleration)
+
+
+@dataclass(frozen=True)
+class DualSpan:
+    points: np.ndarray
+    stamp: float
+    targets: tuple
+    metrics: dict
+    floor: float = HoverIntercept.FLOOR
+
+
+def check_span_age(span, now, remaining=0.):
+    """A newer span cannot refresh the exposure used by an older setpoint."""
+    age = now - span.stamp
+    if not 0 <= age <= MAX_FRAME_AGE - remaining:
+        sampled = span.metrics.get("sample_age_ms")
+        detail = f"取图时 {sampled:.1f} ms，" if sampled is not None else ""
+        raise RuntimeError(f"双频 MPC 轨迹关联图像已过期，停止发送。{detail}"
+                           f"当前 {age*1000:.1f} ms，剩余发送时间 {remaining*1000:.0f} ms，"
+                           f"上限 {MAX_FRAME_AGE*1000:.0f} ms。")
+
+
+def wait_dual_tick(due, cancelled):
+    """Wait on the original clock grid, polling cancellation between short sleeps."""
+    # On the control PC Event.wait can wake a full OS tick late. Never shift
+    # the next deadline to hide overruns, and never spin while holding the GIL.
+    while True:
+        cancelled()
+        now = monotonic()
+        if now >= due:
+            return now
+        sleep(min(DUAL_WAIT_SLICE, due - now))
+
+
+class AdaptiveMpcServo(MpcServo):
+    """One motion writer. The planning worker owns a separate IK connection."""
+
+    pool = None
+    stream = None
+    stop_note = ""
+    opening = False
+    startup_note = ""
+    STARTUP_QUERIES = frozenset((
+        "MotionControl.getServoModeSelect", "MotionControl.isServoModeEnabled",
+        "RobotConfig.getLimitJointMinPositions", "RobotConfig.getLimitJointMaxPositions",
+        "RuntimeMachine.getStatus",
+    ))
+
+    def open_sdk(self):
+        began = monotonic()
+        try:
+            super().open_sdk()
+            if self.sdk is not None:
+                self.sdk.set_timeout_ms(round(1000 * DUAL_START_TIMEOUT))
+        except (RuntimeError, OSError) as error:
+            raise RuntimeError(f"SDK 初始化失败，耗时 {(monotonic()-began)*1000:.0f} ms。{error}") from error
+
+    def open(self, *, defer_servo=True):
+        # Only the startup transport gets a longer timeout. Neither the live
+        # feedback stream nor the independent planning RPC is modified.
+        motion_rpc = self.rpc
+        if hasattr(motion_rpc, "timeout"):
+            self.rpc = copy(motion_rpc)
+            self.rpc.timeout = DUAL_START_TIMEOUT
+        self.opening = True
+        self.startup_note = ""
+        self.start_ack_lost = False
+        try:
+            super().open(defer_servo=True)
+            self.cancelled()
+            if self.start_ack_lost:
+                # super().open has also waited for independent Running feedback.
+                sample = self.feedback.snapshot()
+                if not sample.line_idle or np.max(np.abs(sample.joint_speeds)) > SETTLE_SPEED:
+                    raise RuntimeError("启动回执超时后未确认停稳和空队列，已中止。")
+                self.startup_note += "启动回执超时，已独立确认运行时启动、关节停稳、队列为空，未重复启动。"
+                LOG.warning("MPC RuntimeMachine.start verified by status and feedback; not replayed")
+        finally:
+            self.opening = False
+            self.rpc = motion_rpc
+            if self.sdk is not None:
+                self.sdk.set_timeout_ms(round(1000 * MOTION_RPC_TIMEOUT))
+        if not defer_servo:
+            self.enable_servo()
+
+    def request_runtime_start(self):
+        if self.feedback is None:
+            raise RuntimeError("双频 MPC 缺少独立反馈，禁止启动。")
+        try:
+            super().request_runtime_start()
+        except TimeoutError as timeout:
+            # Never retry the start write. A lost reply is not a rejection.
+            self.cancelled()
+            try:
+                runtime = self.read("RuntimeMachine.getStatus")
+            except (OSError, RuntimeError, HTTPException) as error:
+                raise RuntimeError(f"{timeout} 无法确认运行时状态，未重发启动。{error}") from error
+            if runtime != "Running":
+                raise RuntimeError(f"{timeout} 运行时回读为 {runtime!r}，已中止，未重发启动。") from timeout
+            self.start_ack_lost = True
+
+    def read(self, method, *args):
+        attempts = 2 if self.opening and method in self.STARTUP_QUERIES else 1
+        for attempt in range(1, attempts + 1):
+            if self.opening:
+                self.cancelled()
+            began = monotonic()
+            try:
+                if method == "MotionControl.servoJoint" and self.stream is not None:
+                    return self.stream.call(f"{self.robot}.{method}", *args)
+                result = super().read(method, *args)
+            except TimeoutError as error:
+                elapsed = (monotonic() - began) * 1000
+                LOG.warning("MPC %s timeout after %.1f ms, attempt %d/%d", method, elapsed, attempt, attempts)
+                if attempt == attempts:
+                    raise TimeoutError(f"{method} 请求超时（第 {attempt} 次，耗时 {elapsed:.0f} ms）。") from error
+                self.cancelled()
+                sleep(.025)
+                continue
+            if attempt > 1:
+                self.startup_note += f"{method} 首次超时，重读成功。"
+                LOG.warning("MPC %s read recovered in %.1f ms", method, (monotonic()-began)*1000)
+            elif self.opening and monotonic() - began > MOTION_RPC_TIMEOUT:
+                LOG.warning("MPC slow startup call %s completed in %.1f ms", method, (monotonic()-began)*1000)
+            return result
+
+    def stop_snapshot(self):
+        modern = self.servo_api == "select"
+        methods = ["RuntimeMachine.getStatus", "RobotState.isSteady",
+                   "MotionControl.getQueueSize", "MotionControl.getExecId"]
+        if self.servo_api is not None:
+            methods.append("MotionControl.getServoModeSelect" if modern else "MotionControl.isServoModeEnabled")
+        if hasattr(self.rpc, "batch"):
+            return self.rpc.batch([methods[0], *(f"{self.robot}.{m}" for m in methods[1:])])
+        return [self.read(m) for m in methods]
+
+    def confirm_stopped(self, errors):
+        # Never repeat a write, even if its acknowledgement was lost. Require
+        # all fields in the same fresh poll, never combine partial responses.
+        expected = ["Stopped", True, 0, -1]
+        if self.servo_api is not None:
+            expected.append(0 if self.servo_api == "select" else False)
+        deadline = monotonic() + 1.2
+        last_error = None
+        while monotonic() < deadline:
+            try:
+                values = self.stop_snapshot()
+                if (monotonic() <= deadline and len(values) == len(expected)
+                        and all(type(v) is type(e) and v == e for v, e in zip(values, expected))):
+                    self.moving = False
+                    self.stop_note = "已回读确认运行时停止、关节停稳、队列为空且无执行任务。"
+                    if self.servo_api is not None:
+                        self.stop_note += "已确认伺服退出。"
+                    if errors or last_error:
+                        LOG.warning("MPC stop verified after %s, read error=%s", errors, last_error)
+                        self.stop_note = "停机通信出现异常，复核通过。" + self.stop_note
+                    return
+            except (RuntimeError, OSError, ValueError, HTTPException) as error:
+                last_error = str(error) or type(error).__name__
+            sleep(min(.04, max(0., deadline - monotonic())))
+        if last_error:
+            errors.append(last_error)
+        raise RuntimeError("控制柜停机未完全确认，请立即查看示教器。 " + " / ".join(errors))
+
+    def close(self):
+        # Stop motion before waiting for any in-flight read-only IK call.
+        try:
+            super().close()
+        finally:
+            if self.stream is not None:
+                self.stream.close()
+                self.stream = None
+            if self.pool is not None:
+                self.pool.shutdown(wait=True, cancel_futures=True)
+                self.pool = None
+
+    def validate_point(self, q):
+        self.check_joint_change(self.reference, q)
+        _, _, _, v, a = self.checked_reference(q, None, None, period=SERVO_TICK)
+        previous, _ = self.controller.model.at(self.reference)
+        pose, _ = self.controller.model.at(q)
+        travel, turn = HoverIntercept.errors(pose, previous)
+        if (np.any(np.abs(v) > self.controller.speed + 5e-5)
+                or np.max(np.abs(a)) > .442
+                or np.max(np.abs(a - self.sent_acceleration)) > 6.03 * SERVO_TICK
+                or travel > .025 * SERVO_TICK or turn > .14 * SERVO_TICK):
+            raise JointTargetRejected("双频 MPC 插值速度、加速度或加加速度超限。")
+        return pose, v, a
+
+    def check_feedback_pose(self, state):
+        self.controller.model.check(state.joints, state.flange)
+        if np.max(np.abs(state.joints - self.reference)) > .035:
+            raise RuntimeError("双频 MPC 关节反馈偏离上次指令。")
+
+    def preview_point(self, span, index, check_pose):
+        point = self.validate_point(span.points[index])
+        sample = self.feedback.snapshot()
+        self.check_feedback_pose(sample)
+        check_pose(sample.flange, span.targets, span.floor)
+        check_pose(point[0], span.targets, span.floor)
+        return point, sample
+
+    def send_point(self, q, due, spans, check_pose, *, woke=None, checked=None, remaining=0.):
+        if woke is None:
+            woke = monotonic()
+        prepared = monotonic()
+        if self.stream is not None:
+            try:
+                self.stream.prepare(max(0., due + .006 - prepared))
+            except TimeoutError as error:
+                raise RuntimeError(f"双频 MPC 建连未赶上发送期限，唤醒偏差 {(woke-due)*1000:.1f} ms，"
+                                   f"等待建连 {(monotonic()-prepared)*1000:.1f} ms，已中断，不补发。") from error
+        connected = monotonic()
+        state = self.feedback.snapshot()
+        # A new feedback sample or a newly available next span always gets
+        # its own check. Reuse only immutable results for this exact point.
+        if checked is None or checked[1] is not state:
+            self.check_feedback_pose(state)
+            check_pose(state.flange, spans[0].targets, spans[0].floor)
+        if checked is None:
+            pose, v, a = self.validate_point(q)
+            check_pose(pose, spans[0].targets, spans[0].floor)
+        else:
+            (pose, v, a), _ = checked
+        for newer in spans[1:]:
+            check_pose(state.flange, newer.targets, newer.floor)
+            check_pose(pose, newer.targets, newer.floor)
+        self.cancelled()
+        self.feedback.snapshot()
+        now = time()
+        for index, span in enumerate(spans):
+            check_span_age(span, now, remaining if index == 0 else 0.)
+        self.last_image_age_ms = round((now-spans[0].stamp)*1000, 1)
+        tick = monotonic()
+        interval = tick - self.last_send_at if self.moving else None
+        if (tick > due + DUAL_TICK_TOLERANCE
+                or (interval is not None and abs(interval - SERVO_TICK) > DUAL_TICK_TOLERANCE)):
+            gap = f"间隔 {interval*1000:.1f} ms，" if interval is not None else ""
+            reason = "调度超限" if tick > due + DUAL_TICK_TOLERANCE else "发送间隔超限"
+            raise RuntimeError(f"双频 MPC {reason}，{gap}调度偏差 {(tick-due)*1000:.1f} ms，"
+                               f"唤醒偏差 {(woke-due)*1000:.1f} ms，取规划 {(prepared-woke)*1000:.1f} ms，"
+                               f"等待建连 {(connected-prepared)*1000:.1f} ms，校验 {(tick-connected)*1000:.1f} ms，"
+                               "已中断，不补发。")
+        self.moving, self.last_send_at = True, tick
+        self.command("MotionControl.servoJoint", q.tolist(), 0., 0., SERVO_TICK, .08, 100.)
+        self.ack_ms = (monotonic() - tick) * 1000
+        self.reference, self.sent_velocity, self.sent_acceleration = q, v, a
+        return tick
 
 
 class HoverMetrics:
@@ -917,9 +1256,9 @@ class PickSession:
             return state
 
     def action(self, action, mode="tracking"):
-        if mode not in ("github", "fixed", "moving", "tracking", "intercept"):
+        if mode not in ("github", "fixed", "moving", "tracking", *FOLLOW_MODES):
             raise ValueError("请选择有效的控制模式。")
-        if mode in ("moving", "intercept") and action not in ("start", "plan", "stop"):
+        if mode in ("moving", *FOLLOW_MODES) and action not in ("start", "plan", "stop"):
             raise ValueError("移动板跟随需要先检查当前跟随起点。")
         if action == "stop":
             self.stop.set()
@@ -929,6 +1268,9 @@ class PickSession:
                     raise ValueError("已有一轮抓取在运行。")
                 if self.preview.state()["phase"] != "live" or self.monitor.state()["phase"] != "live":
                     raise ValueError("相机和控制柜都在线后才能开始。")
+                if mode in MPC_MODES and action == "start" and (
+                        self.status["phase"] != "mpc_ready" or self.status.get("control_mode") != mode):
+                    raise ValueError("请先按当前速度档检查 MPC 路线。")
                 if action == "preposition" and (self.status["phase"] != "planned" or self.planned_pose is None):
                     raise ValueError("请先检查预对位路线。")
                 if action == "preposition" and self.planned_mode != mode:
@@ -979,12 +1321,15 @@ class PickSession:
         return MotionFeedback(AuboRpc(self.host, self.source_ip, timeout=.095), self.robot, holding=holding)
 
     def run(self, action="start", mode="tracking"):
-        driver = FollowOnlyServo if mode == "intercept" else Servo
-        servo = driver(AuboRpc(self.host, self.source_ip, timeout=.14), self.robot, self.cancelled, self.motion_feedback,
+        driver = {**dict.fromkeys(DUAL_MODES, AdaptiveMpcServo), "mpc": MpcServo, "mpc_fast": MpcServo,
+                  "intercept": FollowOnlyServo}.get(mode, Servo)
+        servo = driver(AuboRpc(self.host, self.source_ip, timeout=MOTION_RPC_TIMEOUT), self.robot, self.cancelled, self.motion_feedback,
                        lambda: AuboSdkMotion.configured(self.host, self.robot), github=mode == "github")
         status = {"phase": "engaged"}
         try:
-            if mode == "intercept":
+            if mode in MPC_MODES:
+                servo.mpc_mode = mode
+            if mode in FOLLOW_MODES:
                 status = self.follow_intercept(servo, action)
             elif action == "start":
                 if mode == "github":
@@ -1019,12 +1364,22 @@ class PickSession:
             if self.status["phase"] == "github_follow":
                 for key in ("commands_sent", "actual_shift_mm", "actual_motion"):
                     status[key] = self.status[key]
-            if mode in ("moving", "intercept") and "ik_solves" in self.status:
+            if mode in ("moving", *FOLLOW_MODES) and "ik_solves" in self.status:
                 status["note"] = (f"本段上次反馈时已求逆解 {self.status['ik_solves']} 次，"
                                   f"伺服发送 {self.status['servo_sends']} 次。")
         finally:
+            if mode in DUAL_MODES and servo.startup_note:
+                status["note"] = servo.startup_note + status.get("note", "")
+            if mode in DUAL_MODES and self.status.get("tick_ms") is not None:
+                status["control_mode"] = mode
+                status["note"] = (status.get("note", "") + " 上次统计的发送间隔均值 "
+                                  f"{self.status['tick_ms']} ms，最大 {self.status['tick_max_ms']} ms。").strip()
+            if mode in DUAL_MODES and self.status.get("ack_max_ms") is not None:
+                status["note"] = status.get("note", "") + f"最近指令回执最大耗时 {self.status['ack_max_ms']} ms。"
             try:
                 servo.close()
+                if mode in DUAL_MODES and servo.stop_note:
+                    status["note"] = (status.get("note", "") + " " + servo.stop_note).strip()
             except (RuntimeError, OSError, ValueError, HTTPException) as error:
                 status = {**status, "phase": "fault", "error": f"{status.get('error', '')} {error}".strip()}
             with self.lock:
@@ -1203,10 +1558,11 @@ class PickSession:
         self.track(servo, images, start_pose, anchor, observation)
         self.engage(servo, images)
 
-    def measure_moving(self, servo, images, *, after=None):
+    def measure_moving(self, servo, images, *, after=None, timeout=5., guard=None):
         """Fit a contiguous stationary-camera window before starting a new segment."""
-        moving = MovingBoard()
-        end = monotonic() + 5.
+        limits = (.040, radians(14)) if isinstance(servo, MpcServo) and servo.mpc_mode in FAST_MODES else None
+        moving = MovingBoard(follow_limits=limits)
+        end = monotonic() + timeout
         failures = Counter()
         recent_poses = deque()
         usable = 0
@@ -1222,9 +1578,11 @@ class PickSession:
             elif not 0 <= time() - observation[0] <= MAX_FRAME_AGE:
                 failures["曝光时间异常或画面已过期"] += 1
             else:
+                if guard is not None:
+                    guard(start, observation)
                 if moving.samples and observation[0] - moving.stamp > MAX_FRAME_AGE:
                     failures["相邻有效位姿间隔超过 160 ms"] += 1
-                    moving = MovingBoard()
+                    moving = MovingBoard(follow_limits=limits)
                     recent_poses.clear()
                 accepted = moving.update(observation)
                 recent_poses.append((observation[0], accepted))
@@ -1252,7 +1610,7 @@ class PickSession:
         if limit_issue:
             raise RuntimeError(limit_issue)
         detail = "，".join(f"{reason} {count} 次" for reason, count in failures.most_common(3))
-        raise RuntimeError(f"5 秒内采纳 {usable} 帧，最长连续拟合窗口 {best_span * 1000:.0f} ms"
+        raise RuntimeError(f"{timeout:g} 秒内采纳 {usable} 帧，最长连续拟合窗口 {best_span * 1000:.0f} ms"
                            f"（需至少 {OBSERVATION_WINDOW * 1000:g} ms）。{detail or '有效样本不足'}。")
 
     def check_moving_route(self, servo, start, target, normal):
@@ -1345,26 +1703,45 @@ class PickSession:
                 "follow_only": bool(moving.follow_only)}
 
     @staticmethod
-    def check_hover_gap(pose, target, normal):
+    def check_hover_gap(pose, target, normal, floor=HoverIntercept.FLOOR):
         gap = float((pose[:3, 3] - target[:3, 3]) @ normal)
-        if not gap >= HoverIntercept.FLOOR:
-            raise RuntimeError(f"仅跟随要求法向间隙至少 55 mm，当前或预计为 {gap * 1000:.1f} mm。")
+        if not gap >= floor:
+            raise RuntimeError(f"法向间隙要求至少 {floor*1000:g} mm，当前或预计为 {gap * 1000:.1f} mm。")
 
     def follow_intercept(self, servo, action):
-        """Follow an offset above the moving board. There is no contact or return stage."""
+        """All follow modes use hover-only drivers, with no transfer to suction control."""
         if action not in ("plan", "start"):
             raise ValueError("仅跟随模式只支持检查路线、开始和停止。")
         calibration = PickupCalibration(self.directory, self.host, self.robot)
         # Even a dry run checks that both valves are off and have no automatic binding.
         servo.ready(calibration.tcp_offset)
+        mpc = isinstance(servo, MpcServo)
+        dual = isinstance(servo, AdaptiveMpcServo)
+        mode = servo.mpc_mode if mpc else "intercept"
+        phase_prefix = "mpc" if mpc else "intercept"
+        if mpc:
+            self.publish("mpc_model")
+            servo.prepare()
         images = PickObservations(self.preview, calibration, moving=True, follow_only=True)
         start, observation, moving = self.measure_moving(servo, images)
         anchor, axis = moving.predict(time())
         self.check_hover_gap(start, observation[1], observation[2])
+        zone = None
+        if mode in ZONE_MODES:
+            zone = servo.controller.zone = HoverZone(images.tag_to_pick, calibration.size)
+            zone.check_clearance(observation[1], start, observation[2])
+            if mode in DYNAMIC_MODES:
+                servo.controller.dynamic = DynamicSpeed(start)
+
+        def hover_goal(board, normal):
+            return HoverIntercept.hover(zone.project(board, start) if zone else board, normal)
 
         def check_route(board, normal):
             self.check_hover_gap(start, board, normal)
-            goal = HoverIntercept.hover(board, normal)
+            goal = hover_goal(board, normal)
+            if zone:
+                for f in np.linspace(0., 1., 11):
+                    zone.check_clearance(board, pose_between(start, goal, f), normal)
             length, angle = HoverIntercept.errors(start, goal)
             if length > MAX_REACH or angle > MAX_START_ANGLE:
                 raise StartRangeRejected(f"到悬停点需移动 {length * 1000:.1f} mm、转动 {degrees(angle):.1f}°，"
@@ -1375,30 +1752,100 @@ class PickSession:
             servo.check_joint_route(start, goal, "仅跟随悬停", subdivisions=2)
             return goal, length
 
+        def review_route(checked, length, board, normal):
+            self.check_tracking_displacement(board, anchor)
+            self.check_hover_gap(start, board, normal)
+            shift, turn = HoverIntercept.errors(checked, hover_goal(board, normal))
+            if (shift > .006 or turn > radians(4)
+                    or not preposition_candidates(start, board, normal, images, exact=checked)):
+                return check_route(board, normal)
+            return checked, length
+
         hover, travel = check_route(anchor, axis)
         if time() - observation[0] > MAX_FRAME_AGE / 2:
             _, observation, moving = self.measure_moving(servo, images, after=time())
         fresh, normal = moving.predict(time())
-        self.check_tracking_displacement(fresh, anchor)
         self.check_hover_gap(start, observation[1], observation[2])
-        self.check_hover_gap(start, fresh, normal)
-        shift, turn = HoverIntercept.errors(hover, HoverIntercept.hover(fresh, normal))
-        if (shift > .006 or turn > radians(4)
-                or not preposition_candidates(start, fresh, normal, images, exact=hover)):
-            hover, travel = check_route(fresh, normal)
+        hover, travel = review_route(hover, travel, fresh, normal)
         servo.check("RobotState.isSteady", True)
         actual = flange_transform(servo.read("RobotState.getToolPose"))
         drift, rotation = HoverIntercept.errors(actual, start)
         if drift > .002 or rotation > radians(1) or not 0 <= time() - observation[0] <= MAX_FRAME_AGE:
             raise RuntimeError("跟随预检期间起点变化或图像过期，请重新检查。")
+        note = ""
+        if mpc:
+            if dual and servo.parked_servo_api() is None:
+                raise RuntimeError("双频模式要求控制柜支持可确认的 ServoJ 模式。")
+            step = servo.optimize(AdaptiveForecast().update(moving) if dual else moving,
+                                  time() + (PERIOD if dual else 0.))
+            self.check_hover_gap(step.pose, observation[1], observation[2])
+            self.check_hover_gap(step.pose, fresh, normal)
+            if zone:
+                zone.check_clearance(observation[1], step.pose, observation[2])
+                zone.check_clearance(fresh, step.pose, normal)
+            servo.joint_step(servo.inverse_step(servo.reference, step.pose))
+            if dual:
+                trial = copy(servo)
+                for q in JointSpline(servo.reference).span(step.joints):
+                    pose, v, a = trial.validate_point(q)
+                    self.check_hover_gap(pose, observation[1], observation[2])
+                    self.check_hover_gap(pose, fresh, normal)
+                    if zone:
+                        zone.check_clearance(observation[1], pose, observation[2])
+                        zone.check_clearance(fresh, pose, normal)
+                    trial.reference, trial.sent_velocity, trial.sent_acceleration = q, v, a
+            if not 0 <= time() - observation[0] <= MAX_FRAME_AGE:
+                raise RuntimeError("MPC 预检时画面已过期，请重新检查。")
+            note = f"MPC 首步试算 {step.milliseconds:.1f} ms，正逆解校验通过。"
+            if dual:
+                note += f"首段 {SUBSTEPS} 个插值点检查通过，实机发送周期尚待验证。"
+            if zone:
+                note += "区域档按居中 60 mm 标签、200 mm 方板检查，仅悬停。"
+            if mode == "mpc_dynamic":
+                note += "本次按动态速度档独立预检。"
+            if mode == "mpc_rolling":
+                note += "连续滚动档仅更新标定板参考，法兰相对起点仍限 240 mm / 25°。"
         if action == "plan":
-            return {"phase": "intercept_ready", "control_mode": "intercept",
-                    "note": f"当前间隙 {1000 * Approach.errors(actual, fresh, normal)[0]:.1f} mm，"
+            return {"phase": phase_prefix + "_ready", "control_mode": mode,
+                    **(zone.metrics(fresh, actual) if zone else {}),
+                    **(servo.controller.dynamic.metrics if mode in DYNAMIC_MODES else {}),
+                    "note": note + f"当前间隙 {1000 * Approach.errors(actual, fresh, normal)[0]:.1f} mm，"
                             f"初始悬停路线约 {travel * 1000:.1f} mm，板速 {moving.speed * 1000:.1f} mm/s。"
-                            "启动时重新测量并检查，不执行吸取。"}
+                            + "启动时重新测量并检查，不执行吸取。"}
 
         self.cancelled()
-        servo.open()
+        if mpc:
+            self.publish("mpc_runtime" if dual else "mpc_opening")
+        if dual:
+            servo.open(defer_servo=True)
+        else:
+            servo.open()
+        if mpc:
+            # Startup can outlast a vision deadline. Only before the first
+            # setpoint, rebuild the fit from exposures after servo readiness.
+            ready_at = time()
+            self.publish("mpc_reacquire", note=servo.startup_note if dual else "")
+
+            def guard_start(actual, sample):
+                self.check_hover_gap(actual, sample[1], sample[2])
+                self.check_tracking_displacement(sample[1], anchor)
+                drift, rotation = HoverIntercept.errors(actual, start)
+                if drift > .002 or rotation > radians(1):
+                    raise RuntimeError("MPC 启动期间机械臂起点变化，请重新检查路线。")
+
+            actual, observation, moving = self.measure_moving(
+                servo, images, after=ready_at, timeout=1.5, guard=guard_start)
+            self.cancelled()
+            fresh, normal = moving.predict(time())
+            self.check_hover_gap(actual, fresh, normal)
+            review_route(hover, travel, fresh, normal)
+            if not servo.motion_is_quiet():
+                raise RuntimeError("MPC 启动复测时关节未停稳，已中止。")
+            if not 0 <= time() - observation[0] <= MAX_FRAME_AGE:
+                raise RuntimeError("MPC 启动复测图像已过期，请重新检查路线。")
+            self.publish("mpc_first_step")
+            if dual:
+                return self.follow_dual(servo, images, start, anchor, observation, moving)
         planner, approach, plan = HoverIntercept(), Approach(), MovingJointPlan()
         deadline = next_health = monotonic()
         ends = deadline + 38.
@@ -1411,7 +1858,7 @@ class PickSession:
             if update is not None:
                 # A close reading must stop motion even when rejected as a pose outlier.
                 self.check_hover_gap(actual, update[1], update[2])
-                self.check_tracking_displacement(update[1], anchor)
+                self.check_tracking_displacement(update[1], anchor, "相机观测")
             observation, accepted = self.moving_update(moving, observation, update, actual)
             stamp, raw, normal, depth = observation
             now = time()
@@ -1421,19 +1868,25 @@ class PickSession:
                 servo.healthy(True)
                 next_health = cycle + .25
             current, axis = moving.predict(now)
-            self.check_tracking_displacement(current, anchor)
+            offset, turn = self.check_tracking_displacement(current, anchor, "当前估计")
             self.check_hover_gap(actual, raw, normal)
             self.check_hover_gap(actual, current, axis)
-            target, direction, horizon = planner.aim(
-                moving, actual, now, anchor,
-                lambda pose, n, goal: preposition_candidates(actual, pose, n, images, exact=goal))
-            velocity = moving.velocity + np.cross(moving.omega, axis * HoverIntercept.GAP)
-            command, *_ = approach.step(actual, target, direction, PERIOD, min_gap=HoverIntercept.GAP,
-                                        board_velocity=velocity, board_omega=moving.omega, intercept_time=horizon)
             gap, lateral, _ = Approach.errors(actual, raw, normal)
-            estimated_gap = float((actual[:3, 3] - current[:3, 3]) @ axis)
-            command = servo.extend_translation(actual, command, plan, min(gap, estimated_gap),
-                                               accepted and now - stamp <= PERIOD)
+            if mpc:
+                step = servo.optimize(moving, now)
+                command, horizon = step.pose, servo.controller.horizon
+                phase = "mpc_follow"
+            else:
+                target, direction, horizon = planner.aim(
+                    moving, actual, now, anchor,
+                    lambda pose, n, goal: preposition_candidates(actual, pose, n, images, exact=goal))
+                velocity = moving.velocity + np.cross(moving.omega, axis * HoverIntercept.GAP)
+                command, *_ = approach.step(actual, target, direction, PERIOD, min_gap=HoverIntercept.GAP,
+                                            board_velocity=velocity, board_omega=moving.omega, intercept_time=horizon)
+                estimated_gap = float((actual[:3, 3] - current[:3, 3]) @ axis)
+                command = servo.extend_translation(actual, command, plan, min(gap, estimated_gap),
+                                                   accepted and now - stamp <= PERIOD)
+                phase = "intercept_track" if planner.tracking else ("intercept_aim" if horizon else "intercept_align")
             for pose in (actual, command):
                 if np.linalg.norm(pose[:3, 3] - start[:3, 3]) > MAX_REACH:
                     raise RuntimeError("已到本轮 240 mm 跟随范围边界。")
@@ -1442,11 +1895,18 @@ class PickSession:
             if plan.goal is not None:
                 self.check_hover_gap(plan.command, raw, normal)
                 self.check_hover_gap(plan.command, current, axis)
-            phase = "intercept_track" if planner.tracking else ("intercept_aim" if horizon else "intercept_align")
             deadline = cycle + PERIOD
-            servo.send(command, min(deadline - .010, monotonic() + MAX_FRAME_AGE - (time() - stamp)),
-                       actual=actual, plan=plan, phase=(phase, accepted), stamp=stamp)
+            send_by = min(deadline - .010, monotonic() + MAX_FRAME_AGE - (time() - stamp))
             metrics = self.moving_metrics(moving, actual, observation)
+            if mpc:
+                # No replay or shortened IK retry: this tick has exactly one checked solution.
+                servo.send(command, send_by)
+                plan.solves += 1
+                plan.sends += 1
+                metrics.update(mpc_ms=round(step.milliseconds, 2), mpc_iterations=step.iterations,
+                               target_offset_mm=round(offset * 1000, 1), target_angle_deg=round(degrees(turn), 1))
+            else:
+                servo.send(command, send_by, actual=actual, plan=plan, phase=(phase, accepted), stamp=stamp)
             metrics.update(follow_only=True, horizon_ms=round(horizon * 1000), ik_solves=plan.solves,
                            servo_sends=plan.sends, gap_mm=round(gap * 1000, 1),
                            lateral_mm=round(float(np.linalg.norm(lateral)) * 1000, 1),
@@ -1454,7 +1914,230 @@ class PickSession:
             self.publish(phase, **metrics)
             self.stop.wait(max(0., deadline - monotonic()))
         self.cancelled()
-        return {"phase": "intercept_done", "control_mode": "intercept"}
+        return {"phase": phase_prefix + "_done", "control_mode": mode}
+
+    def follow_dual(self, servo, images, start, anchor, observation, moving):
+        """Plan one span ahead. Never queue a second span or replay a stale point."""
+        if servo.feedback is None or servo.servo_api is None:
+            raise RuntimeError("双频 MPC 需要独立的控制柜状态反馈和伺服模式确认。")
+        # Keep the original worker as the sole ServoJ writer. The copied
+        # reference advances in 60 ms knots, separately from 30 ms setpoints.
+        planner = copy(servo)
+        planner.rpc = AuboRpc(self.host, self.source_ip, timeout=.045)
+        planner.sdk = None
+        planner.controller.warm = None
+        forecast = AdaptiveForecast()
+        spline = JointSpline(servo.reference)
+        zone = planner.controller.zone
+        dynamic = planner.controller.dynamic
+        continuous = servo.mpc_mode == "mpc_rolling"
+        rolling = RollingAnchor(anchor, zone, continuous=continuous) if zone else None
+
+        def guard_target(target, source):
+            if rolling:
+                if continuous:
+                    return rolling.guard(target, source)
+                rolling.guard(target)
+            return self.check_tracking_displacement(target, rolling.local if rolling else anchor, source)
+
+        def check_pose(pose, targets, floor=HoverIntercept.FLOOR):
+            if np.linalg.norm(pose[:3, 3] - start[:3, 3]) > MAX_REACH:
+                raise RuntimeError("已到本轮 240 mm 跟随范围边界。")
+            if zone and np.linalg.norm(rotation_error(pose, start)) > MAX_START_ANGLE:
+                raise RuntimeError("区域档法兰相对本轮起点转角超过 25°。")
+            for target, normal in targets:
+                self.check_hover_gap(pose, target, normal, floor)
+                if zone:
+                    zone.check_clearance(target, pose, normal, floor)
+
+        def plan_span(next_due=None):
+            nonlocal observation
+            floor = HoverIntercept.FLOOR
+            def guard_sample(actual, update):
+                check_pose(actual, ((update[1], update[2]),), floor)
+                guard_target(update[1], "相机观测")
+
+            actual, observation, accepted, waited = self.sample_dual_span(
+                images, planner, moving, observation, guard_sample, next_due,
+                dynamic is not None)
+            stamp, raw, normal, depth = observation
+            now = time()
+            sample_age = (now-stamp)*1000
+            transient = None
+            if dynamic is not None:
+                dynamic.ack = getattr(servo, "ack_ms", 0.) / 1000
+                transient = dynamic.admit(moving, actual, normal, now, accepted and servo.moving, zone)
+                issue = self.moving_speed_issue(moving, actual, observation)
+                if issue:
+                    raise RuntimeError(issue)
+                if transient is not None:
+                    predicted, direction = transient
+                    guard_target(predicted, "短时追赶预测")
+                    where = HoverIntercept.hover(zone.project(predicted, actual), direction)
+                    check_pose(where, (transient,))
+                    if not preposition_candidates(actual, predicted, direction, images, exact=where):
+                        raise RuntimeError("短时追赶预测视野或深度不合适，已中断。")
+            current, axis = moving.predict(now)
+            offset, turn = guard_target(current, "当前估计")
+            filtered = forecast.update(moving)
+            # Account for the spline's one-knot delay within the estimator's
+            # 100 ms extrapolation bound. Never advance the exposure stamp.
+            estimate = filtered.forecast(now + PERIOD, PERIOD)
+            guard_target(estimate[0], "自适应估计")
+            targets = ((raw, normal), (current, axis), estimate)
+            if transient is not None:
+                targets += (transient,)
+            check_pose(actual, targets, floor)
+            if zone:
+                selected = HoverIntercept.hover(zone.project(current, actual), axis)
+                check_pose(selected, targets, floor)
+                if not preposition_candidates(actual, current, axis, images, exact=selected):
+                    raise RuntimeError("区域档预计悬停视野、深度或姿态不合适，停止跟随。")
+            step = planner.optimize(filtered, now + PERIOD)
+            check_pose(step.pose, targets, floor)
+            self.cancelled()
+            goal = planner.inverse_step(planner.reference, step.pose)
+            knot, _, _, v, a = planner.joint_step(goal)
+            points = spline.span(knot)
+            planner.reference, planner.sent_velocity, planner.sent_acceleration = knot, v, a
+            gap, lateral, _ = Approach.errors(actual, raw, normal)
+            metrics = self.moving_metrics(moving, actual, observation)
+            if dynamic is not None:
+                metrics.update(dynamic.metrics)
+            if rolling:
+                rolling.advance(current, actual, axis, moving, accepted)
+                # Relative to the initial board pose for display only. Never rebase
+                # the flange check or DynamicSpeed's braking reference.
+                total, total_angle = HoverIntercept.errors(rolling.initial, current)
+                offset, turn = HoverIntercept.errors(rolling.local, current)
+                if continuous:
+                    shift, tilt = HoverIntercept.errors(start, actual)
+                    metrics.update(flange_room_mm=round(float(MAX_REACH-shift)*1000, 1),
+                                   flange_room_deg=round(degrees(MAX_START_ANGLE-tilt), 1))
+                metrics.update(zone.metrics(current, actual), zone_rolls=rolling.count,
+                               zone_total_mm=round(float(total)*1000, 1),
+                               zone_total_deg=round(degrees(total_angle), 1))
+            metrics.update(sample_age_ms=round(sample_age, 1), refresh_ms=round(waited*1000, 1),
+                           follow_only=True, mpc_ms=round(step.milliseconds, 2),
+                           mpc_iterations=step.iterations, horizon_ms=round(planner.controller.horizon*1000),
+                           target_offset_mm=round(offset*1000, 1), target_angle_deg=round(degrees(turn), 1),
+                           gap_mm=round(gap*1000, 1), lateral_mm=round(float(np.linalg.norm(lateral))*1000, 1),
+                           depth_mm=round(depth*1000, 1), linear_weight=round(forecast.weights[0]*100),
+                           turn_weight=round(forecast.weights[1]*100))
+            return DualSpan(points, stamp, targets, metrics, floor)
+
+        servo.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="Hover planner")
+        servo.pool.submit(lambda: None)  # Warm the worker outside the send loop.
+        if servo.sdk is None and hasattr(servo.rpc, "preconnect"):
+            servo.stream = servo.rpc.preconnect()
+        span = plan_span()
+        if not servo.motion_is_quiet():
+            raise RuntimeError("双频 MPC 首段发送前关节未停稳。")
+        if servo.stream is not None:
+            try:
+                servo.stream.wait_ready(MOTION_RPC_TIMEOUT)
+            except TimeoutError as error:
+                raise RuntimeError("双频 MPC 首次 TCP 建连超时，未使能伺服。") from error
+        self.cancelled()
+        check_span_age(span, time(), PERIOD-SERVO_TICK)
+        self.publish("mpc_enabling")
+        servo.enable_servo()
+        self.publish("mpc_first_send")
+        due = monotonic()
+        end = due + 38.
+        pending = None
+        sent = planned = 0
+        intervals = deque(maxlen=50)
+        acks = deque(maxlen=50)
+        last = None
+        while due < end:
+            index = sent % SUBSTEPS
+            checked = preview = None
+            if zone and sent:
+                # Only the writer mutates the prior sent reference. Preview
+                # one point early, never send early or skip the live snapshot.
+                wait_dual_tick(due - .006, self.cancelled)
+                if index:
+                    preview = span
+                elif pending is not None and pending.done():
+                    preview = pending.result()
+                if preview is not None:
+                    checked = servo.preview_point(preview, index, check_pose)
+            woke = wait_dual_tick(due, self.cancelled)
+            if woke >= end:
+                break
+            if index == 0:
+                if pending is not None:
+                    if not pending.done():
+                        raise RuntimeError("双频 MPC 下一段未按时就绪，停止发送。")
+                    span, pending = pending.result(), None
+                planned += 1
+            # A completed plan may already contain a fault or a closer board.
+            # Use it as an additional guard, never as a replacement mid-span.
+            guards = (span, pending.result()) if pending is not None and pending.done() else (span,)
+            tick = servo.send_point(span.points[index], due, guards, check_pose, woke=woke,
+                                    checked=checked if span is preview else None,
+                                    remaining=max(0., due+(SUBSTEPS-1-index)*SERVO_TICK-monotonic()))
+            acks.append(servo.ack_ms)
+            sent += 1
+            if index == 0:
+                pending = servo.pool.submit(lambda next_due=due+PERIOD: plan_span(next_due))
+            if last is not None:
+                intervals.append((tick-last)*1000)
+            last = tick
+            if index == SUBSTEPS-1 or sent == 1:
+                self.publish("mpc_dual_follow", **span.metrics, ik_solves=planned, servo_sends=sent,
+                             age_ms=servo.last_image_age_ms,
+                             ack_ms=round(sum(acks)/len(acks), 2), ack_max_ms=round(max(acks), 2),
+                             connect_ms=round(servo.stream.connect_ms, 2) if servo.stream else None,
+                             tick_ms=round(sum(intervals)/len(intervals), 2) if intervals else None,
+                             tick_max_ms=round(max(intervals), 2) if intervals else None)
+            due += SERVO_TICK
+        self.cancelled()
+        return {"phase": "mpc_done", "control_mode": servo.mpc_mode,
+                "note": f"双频 MPC 已执行 {planned} 段规划、{sent} 条关节指令。"}
+
+    def sample_dual_span(self, images, planner, moving, previous, guard, next_due, dynamic):
+        """Wait only on the planner thread. Budget to the last send, not the first."""
+        began = monotonic()
+        cutoff = began + DUAL_REFRESH_LIMIT
+        if next_due is not None:
+            cutoff = min(cutoff, next_due - DUAL_PLAN_RESERVE)
+        observation = previous
+        accepted = False
+        refresh_start = None
+        while True:
+            self.cancelled()
+            actual, update = images.sample(planner)
+            if update is not None:
+                guard(actual, update)
+            observation, used = self.moving_update(moving, observation, update, actual,
+                                                    defer_speed=dynamic)
+            if update is not None and not used:
+                # Rejected jumps cannot refresh the exposure clock.
+                accepted = False
+            else:
+                accepted |= used
+            now = monotonic()
+            age = time() - observation[0]
+            if not 0 <= age <= MAX_FRAME_AGE:
+                raise RuntimeError("双频 MPC 标签丢失或图像过期。")
+            lead = max(0., next_due-now) if next_due is not None else DUAL_PLAN_RESERVE
+            remaining = lead + (SUBSTEPS-1)*SERVO_TICK
+            issue = getattr(images, "last_issue", None)
+            if accepted and age+remaining <= MAX_FRAME_AGE-DUAL_TICK_TOLERANCE:
+                break
+            if now >= cutoff or (update is not None and not used):
+                break
+            if refresh_start is None:
+                refresh_start = now
+            sleep(min(.002, cutoff-now))
+        if age+remaining > MAX_FRAME_AGE:
+            detail = issue or ("标签位姿未采纳" if not accepted else "没有更近的同步帧")
+            raise RuntimeError(f"双频 MPC 轨迹关联图像预计在末点过期，停止发送。"
+                               f"当前 {age*1000:.1f} ms，距末点 {remaining*1000:.1f} ms，"
+                               f"上限 {MAX_FRAME_AGE*1000:.0f} ms。{detail}。")
+        return actual, observation, accepted, now-refresh_start if refresh_start is not None else 0.
 
     def pick_moving(self, servo):
         images, start, observation, moving, waypoint = self.moving_start(servo)
@@ -1504,10 +2187,14 @@ class PickSession:
                 images, _, observation, moving, _ = self.moving_start(servo, allow_waypoint=False)
 
     @staticmethod
-    def check_tracking_displacement(target, anchor):
-        if (np.linalg.norm(target[:3, 3] - anchor[:3, 3]) > .045
-                or np.linalg.norm(rotation_error(target, anchor)) > radians(14)):
-            raise RuntimeError("目标超出了本轮对位范围。")
+    def check_tracking_displacement(target, anchor, source="目标位姿"):
+        offset = float(np.linalg.norm(target[:3, 3] - anchor[:3, 3]))
+        turn = float(np.linalg.norm(rotation_error(target, anchor)))
+        if not (offset <= .045 and turn <= radians(14)):
+            raise RuntimeError(f"目标超出了本轮对位范围。{source}相对本轮起点的位移 "
+                               f"{offset * 1000:.2f} / 45 mm，转角 {degrees(turn):.2f} / 14°。"
+                               "请重新检查目标位置和路线。")
+        return offset, turn
 
     @staticmethod
     def github_uncertainty(calibration):
@@ -2025,16 +2712,17 @@ class PickSession:
             self.stop.wait(max(0., deadline - monotonic()))
         raise RuntimeError("未在限定时间内到达已验证的线段终点。")
 
-    def moving_update(self, moving, previous, update, actual):
+    def moving_update(self, moving, previous, update, actual, *, defer_speed=False):
         if update is not None and update[0] - previous[0] > MAX_FRAME_AGE:
             raise RuntimeError("移动板的连续视觉反馈已过期，伺服已中断。")
         accepted = update is not None and moving.update(update)
         observation = update if accepted else previous
         if not moving.ready:
             raise RuntimeError("移动板连续观测不足，无法估计板速，伺服已中断。")
-        issue = self.moving_speed_issue(moving, actual, observation)
-        if issue:
-            raise RuntimeError(issue)
+        if not defer_speed:
+            issue = self.moving_speed_issue(moving, actual, observation)
+            if issue:
+                raise RuntimeError(issue)
         return observation, accepted
 
     def track(self, servo, images, origin, anchor, observation, *, moving=None, finish_at=None,
@@ -2268,6 +2956,7 @@ class PickObservations:
         self.tag_to_pick = None
         self.intrinsics = None
         self.last_issue = "尚未采样"
+        self.waiting_sync = False
 
     def sample(self, servo):
         if servo.feedback is None:
@@ -2286,7 +2975,8 @@ class PickObservations:
             flange, stamp = state.flange, state.stamp
             flange_at = servo.feedback.flange_at
         frame = self.preview.tag_before(stamp)
-        if frame is None or frame.stamp <= self.previous_stamp or time() - frame.stamp > MAX_FRAME_AGE:
+        self.waiting_sync = frame is None or frame.stamp <= self.previous_stamp
+        if self.waiting_sync or time() - frame.stamp > MAX_FRAME_AGE:
             self.last_issue = "没有新鲜的同步图像"
             return flange, None
         previous = self.previous_stamp

@@ -69,12 +69,12 @@ class AuboSdkMotion:
         self.connected = False
         try:
             exception_free = self.bind("rpc_set_exception_free", _INT, _POINTER, ctypes.c_bool)
-            timeout = self.bind("rpc_setRequestTimeout", _INT, _POINTER, _INT)
+            self._set_timeout = self.bind("rpc_setRequestTimeout", _INT, _POINTER, _INT)
             connect = self.bind("rpc_connect", _INT, _POINTER, ctypes.c_char_p, _INT)
             login = self.bind("rpc_login", _INT, _POINTER, ctypes.c_char_p, ctypes.c_char_p)
             has_login = self.bind("rpc_hasLogined", ctypes.c_bool, _POINTER)
             self.check("设置错误处理", exception_free(self.client, True))
-            self.check("设置连接超时", timeout(self.client, 1000))
+            self.check("设置连接超时", self._set_timeout(self.client, 1000))
             self.check("连接", connect(self.client, host.encode(), 30004))
             self.connected = True
             self.check("登录", login(self.client, user.encode(), password.encode()))
@@ -92,10 +92,13 @@ class AuboSdkMotion:
             self.calls = {name: self.bind(name, result, _POINTER, *args)
                           for name, (result, args) in _MOTION_CALLS.items()}
             self.runtime_calls = {name: self.bind(name, _INT, _POINTER) for name in self.runtime_methods}
-            self.check("设置运动超时", timeout(self.client, 140))
+            self.set_timeout_ms(140)
         except BaseException:
             self.close()
             raise
+
+    def set_timeout_ms(self, milliseconds):
+        self.check("设置请求超时", self._set_timeout(self.client, milliseconds))
 
     def bind(self, name, result, *args):
         function = getattr(self.library, name)

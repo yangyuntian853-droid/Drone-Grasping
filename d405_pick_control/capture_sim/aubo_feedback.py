@@ -70,7 +70,10 @@ class MotionFeedback:
         self.worker.join(timeout=.25)
 
     def collect(self, started):
-        pose, joints, speeds, *values, outputs, steady, queued, exec_id, runtime = self.rpc.batch(self.methods)
+        try:
+            pose, joints, speeds, *values, outputs, steady, queued, exec_id, runtime = self.rpc.batch(self.methods)
+        except TimeoutError as error:
+            raise TimeoutError(f"运动状态批量查询超时，耗时 {(perf_counter()-started)*1000:.0f} ms。") from error
         finish = perf_counter()
         if abs((time() - finish) - self.clock_offset) > .035:
             raise RuntimeError("系统时钟变动，无法同步相机和机械臂。")
