@@ -2,6 +2,10 @@
 
 当前版本支持 Mac 本机运行的 AUBO i16 六轴空间抓取研究仿真，包含球摆配重、腕部合成 RGB-D 图像、XYZ 预测、分阶段接近、模拟吸盘密封与保持，以及同步浏览器三维视图。三关节 X–Z 台架保留为平面模式。
 
+## 移动板悬停跟随更新
+
+[D405 实机视觉](d405_hardware_vision/README.md)新增平移与转动分开加权的自适应预测，供 [连续滚动区域 MPC](https://github.com/yangyuntian853-droid/Drone-Grasping/tree/aubo_control/d405_pick_control) 使用。完整运行入口见 [software](https://github.com/yangyuntian853-droid/Drone-Grasping/tree/software)。已有手眼标定和研究仿真保持不变。
+
 ## 2026-12-17 静抓动视觉与预测拦截
 
 - [实机视觉模块](d405_hardware_vision/README.md)更新 AprilTag 姿态解算，新增[移动板估速和悬停点预测](d405_hardware_vision/capture_sim/moving_board.py)及[离线测试](d405_hardware_vision/tests/test_moving_vision.py)。

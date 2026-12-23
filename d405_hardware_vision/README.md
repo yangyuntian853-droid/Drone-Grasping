@@ -9,6 +9,12 @@
 | `capture_sim/handeye.py`、`capture_sim/aubo_calibration.py` | 法兰反馈插值、静态取样和手眼外参求解 |
 | `capture_sim/aubo_target.py` | 将曝光时刻的目标观测转换到机械臂基座坐标，可输出 `TARGET_V1` |
 
+## 自适应预测与悬停跟随
+
+[AdaptiveForecast](capture_sim/adaptive_mpc.py)接收 [MovingBoard](capture_sim/moving_board.py) 的带曝光时间的估计，对平移和转动分别加权。拟合变差时减小预测提前量。只向规划器提供过滤后的副本，原始速度检查和图像时间戳保持独立。仅跟随时可以按控制档指定速度上限，近距离判断和默认阈值仍沿用原值。
+
+执行 `python -m pytest -q tests/test_moving_vision.py tests/test_adaptive_forecast.py` 可离线验证预测、异常值和时间戳。
+
 ## 静抓动视觉与预测
 
 [位姿解算](capture_sim/pick_vision.py)支持通过 `refine_ambiguous=True` 对近正视标签的两组 IPPE 候选分别优化。两解一致且通过角点和深度校验时使用优化结果。移动板模式还会根据标签倾角将内部深度换算到中心，减小单点噪声。
