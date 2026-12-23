@@ -10,13 +10,13 @@
 
 ## 当前进展
 
-截至 2026-12-18，公开仓库的代码和实验记录分布在以下四个开发分支。此页是 `main` 的项目入口。
+公开仓库的代码和实验记录分布在以下四个开发分支。此页是 `main` 的项目入口。
 
 | 分支 | 已实现或已有记录 | 文档入口 |
 | --- | --- | --- |
-| `vision` | MuJoCo 中已实现 AUBO i16 对摆动配重的三维识别、跟踪、软接近和模拟吸附。实机视觉模块包含 D405 深度对齐、AprilTag 位姿估计、手眼标定、移动板估速和悬停点预测。 | [MuJoCo 仿真](https://github.com/yangyuntian853-droid/Drone-Grasping/blob/vision/README.md) · [D405 实机视觉](https://github.com/yangyuntian853-droid/Drone-Grasping/blob/vision/d405_hardware_vision/README.md) |
-| `aubo_control` | 已实现固定板 MoveLine 抓取、ServoJ 跟随和移动板抓取流程，包含阀控输出读回、逆解连续性和反馈过期检查。另有独立的 C++17 跟踪控制工程，其验证记录包含 6 项离线测试。 | [Python 台架控制](https://github.com/yangyuntian853-droid/Drone-Grasping/blob/aubo_control/d405_pick_control/README.md) · [C++ 验证记录](https://github.com/yangyuntian853-droid/Drone-Grasping/blob/aubo_control/aubo_real_control/VALIDATION.txt) |
-| `software` | 集成 D405 画面、AUBO 关节与 TCP 状态、阀控状态、路线预检和控制模式切换。12 月 17 日更新后，监控台默认运行「预测拦截＋实时跟随」，以约 80 mm 法向间隙为目标，阀门保持关闭。 | [运行与联调说明](https://github.com/yangyuntian853-droid/Drone-Grasping/blob/software/README.md) |
+| `vision` | MuJoCo 中已实现 AUBO i16 对摆动配重的三维识别、跟踪、软接近和模拟吸附。实机视觉模块包含 D405 深度对齐、AprilTag 位姿估计、手眼标定、移动板估速、悬停点预测和自适应运动滤波。 | [MuJoCo 仿真](https://github.com/yangyuntian853-droid/Drone-Grasping/blob/vision/README.md) · [D405 实机视觉](https://github.com/yangyuntian853-droid/Drone-Grasping/blob/vision/d405_hardware_vision/README.md) |
+| `aubo_control` | 连续滚动区域 MPC 支持自适应预测、动态限速和双频 ServoJ 悬停。固定板与移动板抓取保留独立入口。 | [Python 台架控制](https://github.com/yangyuntian853-droid/Drone-Grasping/blob/aubo_control/d405_pick_control/README.md) · [滚动边界测试](https://github.com/yangyuntian853-droid/Drone-Grasping/blob/aubo_control/d405_pick_control/tests/test_dynamic_mpc.py) |
+| `software` | D405 与 AUBO 监控台集成路线预检、区域投影和法兰余量显示。选择 `mpc_rolling` 可进行仅悬停跟随，不写入数字输出。 | [安装与运行](https://github.com/yangyuntian853-droid/Drone-Grasping/blob/software/README.md) |
 | `base_compensation` | 在 ROS 2 / Gazebo 中实现 IMU 与模拟高度观测融合、岭回归 VAR 短时预测，以及阻尼雅可比反馈和速度前馈。保留 MPC 和神经网络残差对照实验。MOTUS 六轴平台已有轨迹生成、UDP 编解码和本机回环测试。 | [基座补偿](https://github.com/yangyuntian853-droid/Drone-Grasping/blob/base_compensation/BASE_COMPENSATION.md) · [MOTUS 平台工具](https://github.com/yangyuntian853-droid/Drone-Grasping/blob/base_compensation/platform_control/README.md) |
 
 ### 已记录的验证结果
