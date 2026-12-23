@@ -100,6 +100,28 @@ canvas { display: block; width: 100%; height: 100%; object-fit: contain; }
 .pick-note:not([hidden]) { margin-top: .65rem; }
 .hover-comparison { margin-top: .7rem; }
 .hover-comparison summary { cursor: pointer; }
+#mpc-replay, #dual-compare { padding: .7rem .9rem; background: var(--background); border-radius: .6rem; }
+#mpc-replay summary, #dual-compare summary { color: var(--accent); }
+#dual-compare table { width: 100%; border-collapse: collapse; font-size: .85rem; font-variant-numeric: tabular-nums; }
+#dual-compare td, #dual-compare th { text-align: right; padding: .4rem; border-bottom: 1px solid var(--line); }
+#dual-compare :is(td, th):first-child { text-align: left; padding-left: 0; }
+#dual-compare :is(td, th):last-child { color: var(--accent); }
+#dual-chart { width: 100%; height: 150px; display: block; margin-top: .6rem; }
+#zone-pane, .zone-key, .zone-values { display: flex; align-items: center; gap: 1rem; flex-wrap: wrap; }
+#zone-pane { background: var(--background); border-radius: .6rem; padding: .8rem 1rem; margin-top: .7rem; color: var(--muted); font-size: .87rem; }
+.zone-key { flex: 1.4 1 380px; }
+.zone-key svg { width: 6rem; }
+.zone-key div { flex: 1 1 210px; }
+.zone-key p { margin: .2rem 0 0; }
+.zone-key strong { color: var(--text); }
+.zone-values { flex: 1 1 330px; display: grid; grid-template-columns: 1fr 1.25fr; gap: .6rem; font-variant-numeric: tabular-nums; }
+.zone-values b { display: block; color: var(--accent); font-size: 1rem; }
+#dynamic-pane { display: grid; grid-template-columns: repeat(auto-fit,minmax(165px,1fr)); gap: .5rem 1rem; padding: .8rem 1rem; margin-top: .5rem; background: #142c32; border-radius: .6rem; color: var(--muted); font-size: .87rem; }
+#dynamic-pane b { display: block; font-size: 1rem; color: var(--accent); font-variant-numeric: tabular-nums; }
+#dynamic-pane p { grid-column: 1 / -1; margin: 0; }
+#replay-frame { min-width: 8rem; flex: 1; accent-color: var(--accent); }
+#replay-chart { width: 100%; height: 155px; display: block; margin-top: .4rem; }
+#replay-readout { font-variant-numeric: tabular-nums; }
 .hover-comparison .pick-actions, #hover-results { margin-top: .5rem; }
 #hover-results { white-space: pre-line; }
 #pick-start:not(:disabled) { color: #112522; background: var(--accent); border-color: var(--accent); font-weight: 650; }

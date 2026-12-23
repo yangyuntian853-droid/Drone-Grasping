@@ -151,11 +151,13 @@ class Cell:
                 cancelled.set()
 
         session.stop = SimpleNamespace(wait=wait, is_set=cancelled.is_set)
+        if mode in control.DUAL_MODES:
+            monkeypatch.setattr(control, "sleep", wait)
         monkeypatch.setattr(control, "AuboRpc", lambda *args, **kwargs: self.rpc)
         monkeypatch.setattr(control.AuboSdkMotion, "configured", lambda *_: sdk)
         monkeypatch.setattr(control.PickSession, "motion_feedback",
                             lambda _, holding=False: self.line_feedback(holding=holding)
-                            if mode in ("fixed", "github", "moving", "intercept")
+                            if mode in ("fixed", "github", "moving", *control.FOLLOW_MODES)
                             and (feedback is None or holding) else feedback)
         session.run(action, mode)
         return session.state()

@@ -38,7 +38,8 @@ def fit_motion(times, values, tolerance):
 
 
 class MovingBoard:
-    def __init__(self):
+    def __init__(self, *, follow_limits=None):
+        self.follow_limits = follow_limits or (MAX_BOARD_SPEED, MAX_BOARD_TURN_SPEED)
         self.samples = deque(maxlen=18)
         self.pose = None
         self.velocity = np.zeros(3)
@@ -64,11 +65,10 @@ class MovingBoard:
     def follow_only(self):
         return self.speed > APPROACH_SPEED or self.turn_speed > APPROACH_TURN_SPEED
 
-    @staticmethod
-    def speed_limits(gap):
+    def speed_limits(self, gap):
         if gap < FAST_FOLLOW_GAP:
             return APPROACH_SPEED, APPROACH_TURN_SPEED
-        return MAX_BOARD_SPEED, MAX_BOARD_TURN_SPEED
+        return self.follow_limits
 
     @property
     def capture_window(self):

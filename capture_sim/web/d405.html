@@ -26,6 +26,12 @@
         <div class="pick-actions">
           <select id="pick-mode" aria-label="机械臂控制模式" disabled>
             <option value="intercept" selected>预测拦截＋实时跟随 · 不抓取</option>
+            <option value="mpc">MPC 预测跟随 · 仅悬停实验</option>
+            <option value="mpc_fast">MPC 提速档 · 仅悬停实验</option>
+            <option value="mpc_adaptive">自适应 MPC · 双频悬停</option>
+            <option value="mpc_zone">区域 MPC · 双频提速悬停</option>
+            <option value="mpc_dynamic">动态速度区域 MPC · 仅悬停</option>
+            <option value="mpc_rolling">连续滚动区域 MPC · 仅悬停</option>
             <option value="github">GitHub 跟随抓取 · 固定板</option>
             <option value="fixed">官方流程抓取 · MoveLine</option>
             <option value="moving">静抓动 · 移动板 ServoJ</option>
@@ -40,6 +46,62 @@
         </div>
       </div>
       <p id="intercept-info" class="device pick-note">仅悬停跟随 · 目标间隙 80 mm · 不开阀，不回位 · 单轮最多 38 秒，点「停止」可提前结束</p>
+      <p id="mpc-info" class="device pick-note" hidden>MPC 实验 · 每 60 ms 优化未来 10 步，仅执行第一步。先检查模型和悬停路线，再启动实机。</p>
+      <p id="mpc-limits" class="device pick-note" hidden></p>
+      <div id="zone-pane" hidden>
+        <div class="zone-key">
+          <svg viewBox="-105 -105 210 210" role="img" aria-label="200 毫米方板的中心跟随区域">
+            <rect x="-100" y="-100" width="200" height="200" rx="4" fill="#233343" stroke="#748a9c" stroke-width="2"/>
+            <rect x="-30" y="-30" width="60" height="60" fill="#0e131a" stroke="#bbcbd9" stroke-width="2"/>
+            <rect x="-20" y="-20" width="40" height="40" fill="#1c7067" stroke="#84efdb" stroke-width="3"/>
+            <circle id="zone-point" r="6" fill="#ffbf75" visibility="hidden"/>
+          </svg>
+          <div><strong>200 × 200 mm 方板 · 居中 ID 0</strong>
+            <p>黑框 60 mm，青框为 40 × 40 mm 跟随区域。橙点为标定参考点的板面投影。</p>
+            <p id="zone-description">保持法向对齐，板内转角容差 ±12°。仅悬停，不判定吸盘覆盖。</p>
+          </div>
+        </div>
+        <div class="zone-values">
+          <div>距区域边界外侧<b id="zone-distance">—</b></div>
+          <div>板内相对转角<b id="zone-angle">—</b></div>
+          <div>参考点更新<b id="zone-count">—</b></div>
+          <div>目标相对起点位移 / 转角<b id="zone-global">—</b></div>
+        </div>
+      </div>
+      <div id="dynamic-pane" hidden>
+        <div>首步线速度 / 当前上限<b id="dynamic-linear">—</b></div>
+        <div>首步角速度 / 当前上限<b id="dynamic-angular">—</b></div>
+        <div>调速依据<b id="dynamic-reason">—</b></div>
+        <div>制动估计用延迟<b id="dynamic-delay">—</b></div>
+        <div id="flange-margin" hidden>法兰剩余位移 / 转角裕量<b id="flange-room">—</b></div>
+        <p>仅显示规划值。起步目标上限 40 mm/s、14°/s。跟随中通过预测复核后，最多 180 ms 允许目标达到 55 mm/s、20°/s。法向仍限 20 mm/s。</p>
+      </div>
+      <details class="hover-comparison" id="dual-compare" hidden>
+        <summary>标准档与双频档 · 离线对照（无实机指令）</summary>
+        <p class="device" id="dual-summary">加载对照数据…</p>
+        <div id="dual-results" hidden>
+          <table>
+            <thead><tr><th>同一组模拟输入</th><th>标准档</th><th>自适应双频</th></tr></thead>
+            <tbody>
+              <tr><td>静止段末端速度 RMS</td><td id="base-speed"></td><td id="dual-speed"></td></tr>
+              <tr><td>往返段位置误差 RMS</td><td id="base-error"></td><td id="dual-error"></td></tr>
+            </tbody>
+          </table>
+          <canvas id="dual-chart" aria-label="目标、标准档和双频档模拟末端 X 位移"></canvas>
+        </div>
+      </details>
+      <details class="hover-comparison" id="mpc-replay" hidden>
+        <summary>离线回放 · i16 模拟悬停与往返跟随（无实机指令）</summary>
+        <p class="device" id="replay-summary">加载本机模拟数据…</p>
+        <div id="replay-data" hidden>
+          <canvas id="replay-chart" width="1152" height="162" aria-label="目标和模拟末端的横向位移曲线"></canvas>
+          <div class="pick-actions">
+            <button type="button" id="replay-play">播放模拟</button>
+            <input type="range" id="replay-frame" min="0" value="0" aria-label="回放时间">
+            <output class="device" id="replay-readout"></output>
+          </div>
+        </div>
+      </details>
       <div id="demo-pane" hidden>
         <p class="device">在本机 AuboSim 中运行 SDK 原版点位和轨迹。</p>
         <div class="pick-actions">
@@ -59,7 +121,15 @@
         <div id="pick-lateral-row"><dt>横向偏差</dt><dd><span id="pick-lateral">—</span> mm</dd></div>
         <div id="pick-depth-row"><dt>标签深度</dt><dd><span id="pick-depth">—</span> mm</dd></div>
         <div id="pick-age-row"><dt>图像延迟</dt><dd><span id="pick-age">—</span> ms</dd></div>
+        <div id="dual-age-row" hidden><dt>规划取图帧龄 / 等新帧</dt><dd><span id="dual-age">—</span> / <span id="dual-refresh">—</span> ms</dd></div>
         <div id="pick-horizon-row" hidden><dt>预测提前量</dt><dd><span id="pick-horizon">—</span> ms</dd></div>
+        <div id="mpc-row" hidden><dt>求解时间 / 迭代次数</dt><dd><span id="mpc-time">—</span> ms / <span id="mpc-iterations">—</span> 次</dd></div>
+        <div id="mpc-offset-row" hidden><dt>相对起点位移 / 上限</dt><dd><span id="mpc-offset">—</span> / 45 mm</dd></div>
+        <div id="mpc-angle-row" hidden><dt>相对起点转角 / 上限</dt><dd><span id="mpc-angle">—</span> / 14°</dd></div>
+        <div id="dual-weight-row" hidden><dt>平移 / 转动预测权重</dt><dd><span id="dual-linear">—</span>% / <span id="dual-turn">—</span>%</dd></div>
+        <div id="dual-tick-row" hidden><dt>近 50 次发送间隔 · 均值 / 最大</dt><dd><span id="dual-tick">—</span> / <span id="dual-max">—</span> ms</dd></div>
+        <div id="dual-ack-row" hidden><dt>近 50 次指令回执 · 均值 / 最大</dt><dd><span id="dual-ack">—</span> / <span id="dual-ack-max">—</span> ms</dd></div>
+        <div id="dual-connect-row" hidden><dt>本次后台建连</dt><dd><span id="dual-connect">—</span> ms</dd></div>
         <div id="pick-commands-row" hidden><dt>已受理指令</dt><dd id="pick-commands">—</dd></div>
         <div id="pick-motion-row" hidden><dt>实测末端位移</dt><dd><span id="pick-motion">—</span> mm</dd></div>
         <div id="pick-target-speed-row" hidden><dt>抓取点速度 / 上限</dt><dd><span id="pick-target-speed">—</span> / <span id="pick-speed-limit">—</span> mm/s</dd></div>

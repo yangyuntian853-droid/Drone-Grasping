@@ -4,11 +4,18 @@ import argparse
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import socket
 from threading import Condition, Lock, Thread
 from time import monotonic, time
 from urllib.parse import parse_qs, urlsplit
+
+if __name__ == "__main__":
+    # Keep small MPC matrix operations from spawning competing BLAS workers.
+    # Scope defaults to this server process, respecting explicit overrides.
+    os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+    os.environ.setdefault("OMP_NUM_THREADS", "1")
 
 import cv2
 import numpy as np
@@ -19,6 +26,7 @@ from .aubo_demo import DEFAULT_DIR as DEFAULT_DEMO_DIR, DemoSession
 from .d405 import FPS, HEIGHT, WIDTH, available_fps, open_camera, rgbd_frame
 from .pick_control import PickSession
 from .pick_vision import TagFrame, tag_corners
+from .zone_mpc import zone_outline
 from .aubo_target import SUPPORTED_CLOCKS
 from .vision import TagCamera, robust_depth_point
 
@@ -99,14 +107,19 @@ class Preview:
         self.sequence = 0
         self.depth_tag_count = 0
         self.frame = None
+        self.encode_lock = Lock()
+        self.encoded = None
         self.tag_frames = deque(maxlen=12)
         self.worker = Thread(target=self.run, name="D405 capture", daemon=True)
 
     def state(self):
         with self.changed:
+            latest = self.tag_frames[-1] if self.tag_frames else None
             return {
                 "phase": self.phase, "fps": self.fps, "rates": self.rates[:],
                 "width": WIDTH, "height": HEIGHT, "usb": self.usb, "error": self.error,
+                "capture_age_ms": round((time()-latest.stamp)*1000, 1) if latest else None,
+                "tag_depth_valid": latest is not None and latest.depth is not None,
             }
 
     def request(self, fps, running):
@@ -131,8 +144,23 @@ class Preview:
                 or (self.frame is not None and self.frame[0] > after),
                 timeout=1.2,
             )
-            if self.frame is not None and self.frame[0] > after:
-                return self.frame
+            if self.frame is None or self.frame[0] <= after:
+                return None
+        # The capture loop publishes the tag immediately. JPEG and depth
+        # colourisation run only for preview clients, outside the capture lock.
+        with self.encode_lock:
+            with self.changed:
+                frame = self.frame
+                if frame is None or frame[0] <= after:
+                    return None
+                revision = self.revision
+            number, color, depth, observed, offset, tag, z, corners = frame
+            if self.encoded is None or self.encoded[0] != number:
+                jpeg, coverage = preview_jpeg(color, depth)
+                self.encoded = number, jpeg, observed, coverage, offset, tag, z, corners
+            with self.changed:
+                if not self.closed and self.phase == "live" and self.revision == revision:
+                    return self.encoded
 
     def tag_before(self, stamp):
         with self.changed:
@@ -211,7 +239,6 @@ class Preview:
                     timestamps.popleft()
                 observed = 1000 * (len(timestamps) - 1) / (timestamp - timestamps[0]) if len(timestamps) > 1 else None
                 tag, tag_z, corners, support = mark_tag(detector, color, depth, intrinsics)
-                jpeg, coverage = preview_jpeg(color, depth)
                 with self.changed:
                     if self.closed or self.revision != revision:
                         return
@@ -221,7 +248,8 @@ class Preview:
                     self.usb = calibration["usb"]
                     self.phase = "live"
                     self.error = None
-                    self.frame = self.sequence, jpeg, observed, coverage, offset, tag, None if tag_z is None else tag_z * 1000
+                    self.frame = (self.sequence, color, depth, observed, offset, tag,
+                                  None if tag_z is None else tag_z * 1000, corners)
                     if clock_changed:
                         self.tag_frames.clear()
                     if domain in SUPPORTED_CLOCKS and -.015 <= time() - timestamp / 1000 <= .20:
@@ -239,8 +267,9 @@ class LocalMonitorServer(ThreadingHTTPServer):
 
 
 def serve(port, serial, robot_host="192.168.192.88", robot_source_ip="192.168.192.55",
-          robot_name="rob1", calibration=DEFAULT_DIR, demo_directory=DEFAULT_DEMO_DIR):
+          robot_name="rob1", calibration=DEFAULT_DIR, demo_directory=DEFAULT_DEMO_DIR, fps=FPS):
     preview = Preview(serial)
+    preview.fps = fps
     robot = RobotMonitor(robot_host, robot_source_ip, robot_name)
     pickup = PickSession(preview, robot, robot_host, robot_source_ip, robot_name, calibration)
     demos = DemoSession(demo_directory)
@@ -300,6 +329,16 @@ def serve(port, serial, robot_host="192.168.192.88", robot_source_ip="192.168.19
                 self.send(robot.state())
             elif route.path == "/api/pick":
                 self.send(pickup.state())
+            elif route.path == "/api/mpc-compare":
+                try:
+                    self.send(Path("outputs/d405/mpc-compare.json").read_bytes())
+                except FileNotFoundError:
+                    self.send({"error": "请先运行 python -m capture_sim.mpc_compare 生成对照数据。"}, status=404)
+            elif route.path == "/api/mpc-replay":
+                try:
+                    self.send(Path("outputs/d405/mpc-replay.json").read_bytes())
+                except FileNotFoundError:
+                    self.send({"error": "请先运行 python -m capture_sim.mpc_replay 生成离线数据。"}, status=404)
             elif route.path == "/api/demo":
                 self.send(demos.state())
             elif route.path == "/api/frame":
@@ -312,8 +351,12 @@ def serve(port, serial, robot_host="192.168.192.88", robot_source_ip="192.168.19
                 if frame is None:
                     self.send(status=204)
                     return
-                number, jpeg, fps, coverage, offset, tag, tag_z = frame
+                number, jpeg, fps, coverage, offset, tag, tag_z, corners = frame
+                extra = ()
+                if tag == "depth" and corners is not None and parse_qs(route.query).get("zone") == ["1"]:
+                    extra = (("X-Zone-Outline", json.dumps(zone_outline(corners), allow_nan=False)),)
                 self.send(jpeg, "image/jpeg", headers=(
+                    *extra,
                     ("X-Frame-Sequence", str(number)),
                     ("X-Observed-FPS", "" if fps is None else f"{fps:.2f}"),
                     ("X-Depth-Coverage", f"{coverage:.5f}"),
@@ -376,6 +419,8 @@ def serve(port, serial, robot_host="192.168.192.88", robot_source_ip="192.168.19
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=8766)
+    parser.add_argument("--fps", type=int, choices=(5, 15, 30, 60, 90), default=FPS,
+                        help="Initial camera rate, adjusted to available profiles at connection.")
     parser.add_argument("--serial")
     parser.add_argument("--robot-host", default="192.168.192.88")
     parser.add_argument("--robot-source-ip", default="192.168.192.55",
@@ -388,8 +433,10 @@ def main():
     if not 1 <= args.port <= 65535:
         parser.error("Choose a port between 1 and 65535.")
     serve(args.port, args.serial, args.robot_host, args.robot_source_ip, args.robot_name, args.calibration,
-          args.official_demo_dir)
+          args.official_demo_dir, fps=args.fps)
 
 
 if __name__ == "__main__":
+    # Avoid an OpenCV worker burst on every 640x480 frame in the servo process.
+    cv2.setNumThreads(1)
     main()
